@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import html
 import json
@@ -69,7 +70,8 @@ TELEGRAM_TEMPLATE_VARIABLES = [
     {"key": "{group}", "label": "分组", "example": "重要账号"},
     {"key": "{email}", "label": "收件邮箱", "example": "user@outlook.com"},
     {"key": "{folder}", "label": "文件夹", "example": "收件箱"},
-    {"key": "{subject}", "label": "邮件主题", "example": "Your verification code is 482910"},
+    {"key": "{subject}", "label": "邮件主题", "example": "您的验证码是 482910（Your verification code is 482910）"},
+    {"key": "{subject_raw}", "label": "原始主题", "example": "Your verification code is 482910"},
     {"key": "{sender}", "label": "发件人全称", "example": "GitHub <noreply@github.com>"},
     {"key": "{sender_email}", "label": "发件人邮箱", "example": "noreply@github.com"},
     {"key": "{date}", "label": "邮件时间", "example": "2026-11-27 09:30:00"},
@@ -90,6 +92,74 @@ TELEGRAM_SUMMARY_VARIABLES = [
 
 MAX_TG_MESSAGE_CHARS = 3950
 MAX_TG_ATTACHMENT_BYTES = 20 * 1024 * 1024
+_SUBJECT_TRANSLATE_CACHE_MAX = 500
+_subject_translate_cache_lock = threading.Lock()
+_subject_translate_cache: "OrderedDict[tuple[str, str], str]" = OrderedDict()
+
+
+def needs_subject_translation(subject: str) -> bool:
+    text = (subject or "").strip()
+    if not text or text == "(无主题)":
+        return False
+    cjk_count = 0
+    kana_count = 0
+    foreign_alpha = 0
+    for ch in text:
+        code = ord(ch)
+        if 0x3040 <= code <= 0x30FF or 0x31F0 <= code <= 0x31FF:
+            kana_count += 1
+        elif 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:
+            cjk_count += 1
+        elif ch.isalpha():
+            foreign_alpha += 1
+    # Japanese (contains Hiragana/Katakana) should always be translated to Chinese
+    if kana_count >= 1:
+        return True
+    # Already Chinese (contains >=2 Han characters, or >=1 Han character with no foreign letters)
+    if cjk_count >= 2 or (cjk_count >= 1 and foreign_alpha == 0):
+        return False
+    return foreign_alpha >= 2
+
+
+def format_translated_subject(
+    subject: str,
+    *,
+    enabled: bool,
+    provider: str = "free",
+    api_key: str = "",
+    model: str = "",
+    fallback_to_free: bool = True,
+) -> str:
+    raw = (subject or "").strip()
+    if not raw or not enabled or not needs_subject_translation(raw):
+        return subject or "(无主题)"
+    cache_key = (f"{provider}:{model}", raw)
+    with _subject_translate_cache_lock:
+        cached = _subject_translate_cache.get(cache_key)
+        if cached is not None:
+            _subject_translate_cache.move_to_end(cache_key)
+            return cached
+    try:
+        translated, _ = translate_text_to_chinese(
+            raw,
+            provider=provider,
+            api_key=api_key,
+            model=model,
+            fallback_to_free=fallback_to_free,
+        )
+        cleaned = re.sub(r"\s+", " ", (translated or "")).strip().strip('"\'“”')
+    except Exception:
+        return raw
+    if not cleaned or cleaned.casefold() == raw.casefold():
+        formatted = raw
+    else:
+        formatted = f"{cleaned}（{raw}）"
+    with _subject_translate_cache_lock:
+        _subject_translate_cache[cache_key] = formatted
+        _subject_translate_cache.move_to_end(cache_key)
+        while len(_subject_translate_cache) > _SUBJECT_TRANSLATE_CACHE_MAX:
+            _subject_translate_cache.popitem(last=False)
+    return formatted
 
 
 def normalize_telegram_buttons(values: object) -> list[str]:
@@ -205,6 +275,7 @@ def build_mail_template_context(
     account_email: str,
     folder: str,
     subject: str,
+    subject_raw: str = "",
     sender: str,
     sender_email: str,
     date_text: str,
@@ -236,6 +307,7 @@ def build_mail_template_context(
         "email": account_email or "-",
         "folder": folder or "收件箱",
         "subject": subject or "(无主题)",
+        "subject_raw": subject_raw or subject or "(无主题)",
         "sender": sender or sender_email or "-",
         "sender_email": sender_email or "-",
         "date": date_text or "-",

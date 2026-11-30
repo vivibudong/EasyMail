@@ -158,6 +158,7 @@ export interface AppSettings {
   telegram_interactive_enabled: boolean
   telegram_buttons: string[]
   telegram_body_max_chars: number
+  telegram_translate_subject: boolean
   translate_provider: string
   translate_api_key: string
   translate_model: string

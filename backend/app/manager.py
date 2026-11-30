@@ -61,6 +61,7 @@ from .telegram_bot import (
     TelegramBotWorker,
     build_mail_inline_keyboard,
     build_mail_template_context,
+    format_translated_subject,
     normalize_telegram_buttons,
     render_telegram_template,
     telegram_api_call,
@@ -362,6 +363,22 @@ class MailManager:
             "button_options": TELEGRAM_BUTTON_OPTIONS,
         }
 
+    def _format_tg_subject(self, raw_subject: str) -> str:
+        with self.lock:
+            enabled = bool(self.settings.telegram_translate_subject)
+            provider = self.settings.translate_provider
+            api_key = self.settings.translate_api_key
+            model = self.settings.translate_model
+            fallback_to_free = bool(self.settings.translate_fallback_to_free)
+        return format_translated_subject(
+            raw_subject,
+            enabled=enabled,
+            provider=provider,
+            api_key=api_key,
+            model=model,
+            fallback_to_free=fallback_to_free,
+        )
+
     def render_instant_mail_notification(
         self,
         account: MailAccount,
@@ -370,30 +387,44 @@ class MailManager:
         template_override: Optional[str] = None,
         parse_mode_override: Optional[str] = None,
     ) -> str:
-        parse_mode = (
-            parse_mode_override
-            if parse_mode_override is not None
-            else (self.settings.telegram_parse_mode or "HTML")
-        )
-        template = (
-            template_override
-            if template_override is not None
-            else (self.settings.telegram_instant_template.strip() or DEFAULT_TELEGRAM_INSTANT_TEMPLATE)
-        )
-        codes = [str(c.get("code", "")).strip() for c in (item.verification_codes or []) if isinstance(c, dict)]
+        with self.lock:
+            parse_mode = (
+                parse_mode_override
+                if parse_mode_override is not None
+                else (self.settings.telegram_parse_mode or "HTML")
+            )
+            template = (
+                template_override
+                if template_override is not None
+                else (self.settings.telegram_instant_template.strip() or DEFAULT_TELEGRAM_INSTANT_TEMPLATE)
+            )
+            group_name = account.group_name or "未分组"
+            account_email = account.email
+            folder = self._folder_display_name(item.folder)
+            raw_subject = item.subject or "(无主题)"
+            sender = item.from_text
+            sender_email = self._extract_sender_email(item.from_text)
+            date_text = item.date_text or format_shanghai_time(item.date_value)
+            codes = [str(c.get("code", "")).strip() for c in (item.verification_codes or []) if isinstance(c, dict)]
+            preview = item.body_text
+            has_attachments = bool(item.has_attachments or item.attachments)
+            note = account.note
+            tags = list(account.tags)
+        display_subject = self._format_tg_subject(raw_subject)
         ctx, raw_keys = build_mail_template_context(
-            group_name=account.group_name or "未分组",
-            account_email=account.email,
-            folder=self._folder_display_name(item.folder),
-            subject=item.subject,
-            sender=item.from_text,
-            sender_email=self._extract_sender_email(item.from_text),
-            date_text=item.date_text or format_shanghai_time(item.date_value),
+            group_name=group_name,
+            account_email=account_email,
+            folder=folder,
+            subject=display_subject,
+            subject_raw=raw_subject,
+            sender=sender,
+            sender_email=sender_email,
+            date_text=date_text,
             codes=codes,
-            preview=item.body_text,
-            has_attachments=bool(item.has_attachments or item.attachments),
-            note=account.note,
-            tags=account.tags,
+            preview=preview,
+            has_attachments=has_attachments,
+            note=note,
+            tags=tags,
             parse_mode=parse_mode,
         )
         return render_telegram_template(template, ctx, parse_mode=parse_mode, raw_keys=raw_keys)
@@ -414,11 +445,14 @@ class MailManager:
             if template_override is not None
             else (self.settings.telegram_instant_template.strip() or DEFAULT_TELEGRAM_INSTANT_TEMPLATE)
         )
+        sample_raw_subject = "[Test] Your verification code is 482910"
+        sample_display_subject = self._format_tg_subject(sample_raw_subject)
         ctx, raw_keys = build_mail_template_context(
             group_name="示例分组",
             account_email="demo@outlook.com",
             folder="收件箱",
-            subject="[测试通知] Your verification code is 482910",
+            subject=sample_display_subject,
+            subject_raw=sample_raw_subject,
             sender="EasyMail Bot <noreply@easymail.local>",
             sender_email="noreply@easymail.local",
             date_text=format_shanghai_time(self._now_shanghai()),
@@ -487,29 +521,34 @@ class MailManager:
         parse_mode = self.settings.telegram_parse_mode or "HTML"
         text = ""
         reply_markup = None
+        account = None
+        item = None
         with self.lock:
             item = self.mail_items.get(local_key) if local_key else None
             account = self.find_account(item.account_email) if item else self.find_account(str(payload.get("email", "")))
             interactive = bool(self.settings.telegram_interactive_enabled)
             buttons = normalize_telegram_buttons(self.settings.telegram_buttons)
-            if account and item:
-                text = self.render_instant_mail_notification(account, item)
-                if interactive and hasattr(self, "telegram_bot"):
-                    ref_id = self.telegram_bot.register_mail_ref(item.local_key)
-                    reply_markup = build_mail_inline_keyboard(
-                        ref_id,
-                        enabled_buttons=buttons,
-                        expanded=False,
-                        is_starred=item.is_starred,
-                        is_unread=item.is_unread,
-                        has_attachments=bool(item.has_attachments or item.attachments),
-                    )
+            if account and item and interactive and hasattr(self, "telegram_bot"):
+                ref_id = self.telegram_bot.register_mail_ref(item.local_key)
+                reply_markup = build_mail_inline_keyboard(
+                    ref_id,
+                    enabled_buttons=buttons,
+                    expanded=False,
+                    is_starred=item.is_starred,
+                    is_unread=item.is_unread,
+                    has_attachments=bool(item.has_attachments or item.attachments),
+                )
+        if account and item:
+            text = self.render_instant_mail_notification(account, item)
         if not text:
+            raw_subject = str(payload.get("subject") or "(无主题)")
+            display_subject = self._format_tg_subject(raw_subject)
             ctx, raw_keys = build_mail_template_context(
                 group_name=str(payload.get("group_name") or "未分组"),
                 account_email=str(payload.get("email") or "-"),
                 folder=str(payload.get("folder") or "收件箱"),
-                subject=str(payload.get("subject") or "(无主题)"),
+                subject=display_subject,
+                subject_raw=raw_subject,
                 sender=str(payload.get("sender") or payload.get("sender_email") or "-"),
                 sender_email=str(payload.get("sender_email") or "-"),
                 date_text=str(payload.get("date_text") or format_shanghai_time(self._now_shanghai())),
@@ -650,11 +689,14 @@ class MailManager:
 
         rendered_items: list[str] = []
         for item in items:
+            raw_subject = str(item.get("subject") or "(无主题)")
+            display_subject = self._format_tg_subject(raw_subject)
             ctx, raw_keys = build_mail_template_context(
                 group_name=str(item.get("group_name") or "未分组"),
                 account_email=str(item.get("email") or "-"),
                 folder=str(item.get("folder") or "收件箱"),
-                subject=str(item.get("subject") or "(无主题)"),
+                subject=display_subject,
+                subject_raw=raw_subject,
                 sender=str(item.get("sender") or item.get("sender_email") or "-"),
                 sender_email=str(item.get("sender_email") or "-"),
                 date_text=str(item.get("date_text") or item.get("received_at") or "-"),
@@ -1820,6 +1862,9 @@ class MailManager:
             self.settings.telegram_body_max_chars = max(
                 400,
                 min(3200, int(payload.get("telegram_body_max_chars", self.settings.telegram_body_max_chars) or 1800)),
+            )
+            self.settings.telegram_translate_subject = bool(
+                payload.get("telegram_translate_subject", self.settings.telegram_translate_subject)
             )
             translate_provider = normalize_translate_provider(
                 payload.get("translate_provider", self.settings.translate_provider)

@@ -120,6 +120,7 @@ class AppSettings:
         default_factory=lambda: ["body", "translate", "attachments", "star", "mark_read", "delete"]
     )
     telegram_body_max_chars: int = 1800
+    telegram_translate_subject: bool = True
     translate_provider: str = "free"
     translate_api_key: str = ""
     translate_model: str = ""
@@ -329,6 +330,7 @@ def settings_to_dict(settings: AppSettings) -> dict:
         "telegram_interactive_enabled": bool(settings.telegram_interactive_enabled),
         "telegram_buttons": normalize_telegram_buttons_list(settings.telegram_buttons),
         "telegram_body_max_chars": max(400, min(3200, int(settings.telegram_body_max_chars or 1800))),
+        "telegram_translate_subject": bool(settings.telegram_translate_subject),
         "translate_provider": settings.translate_provider,
         "translate_api_key": settings.translate_api_key,
         "translate_model": settings.translate_model,
@@ -501,6 +503,7 @@ def settings_from_dict(data: dict) -> AppSettings:
         telegram_interactive_enabled=bool(data.get("telegram_interactive_enabled", True)),
         telegram_buttons=normalize_telegram_buttons_list(data.get("telegram_buttons")),
         telegram_body_max_chars=max(400, min(3200, int(data.get("telegram_body_max_chars", 1800) or 1800))),
+        telegram_translate_subject=bool(data.get("telegram_translate_subject", True)),
         translate_provider=str(data.get("translate_provider", "free") or "free").strip().lower(),
         translate_api_key=str(data.get("translate_api_key", "") or "").strip(),
         translate_model=str(data.get("translate_model", "") or "").strip(),

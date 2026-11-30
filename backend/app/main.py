@@ -430,6 +430,7 @@ class SettingsRequest(BaseModel):
         default_factory=lambda: ["body", "translate", "attachments", "star", "mark_read", "delete"]
     )
     telegram_body_max_chars: int = 1800
+    telegram_translate_subject: bool = True
     translate_provider: str = "free"
     translate_api_key: str = ""
     translate_model: str = ""

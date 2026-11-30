@@ -321,6 +321,11 @@
                 </label>
 
                 <label class="inline-flex items-center gap-2 text-sm text-gray-700 dark:text-dark-300 md:col-span-2">
+                  <input v-model="form.telegram_translate_subject" type="checkbox" />
+                  自动翻译外语邮件主题（非中文主题自动译为中文并在括号内附带原文，实时推送与每小时汇总均生效）
+                </label>
+
+                <label class="inline-flex items-center gap-2 text-sm text-gray-700 dark:text-dark-300 md:col-span-2">
                   <input v-model="form.telegram_interactive_enabled" type="checkbox" />
                   启用 Telegram 互动按钮与 Bot 快捷指令（免 Webhook，通过长轮询自动响应）
                 </label>
@@ -1125,6 +1130,7 @@ const form = reactive<AppSettings>({
   telegram_interactive_enabled: true,
   telegram_buttons: ['body', 'translate', 'attachments', 'star', 'mark_read', 'delete'],
   telegram_body_max_chars: 1800,
+  telegram_translate_subject: true,
   translate_provider: 'free',
   translate_api_key: '',
   translate_model: '',
@@ -1145,7 +1151,8 @@ const notificationMeta = ref<NotificationTemplateMeta>({
     { key: '{group}', label: '分组', example: '重要账号' },
     { key: '{email}', label: '收件邮箱', example: 'user@outlook.com' },
     { key: '{folder}', label: '文件夹', example: '收件箱' },
-    { key: '{subject}', label: '邮件主题', example: 'Your verification code is 482910' },
+    { key: '{subject}', label: '邮件主题', example: '您的验证码是 482910（Your verification code is 482910）' },
+    { key: '{subject_raw}', label: '原始主题', example: 'Your verification code is 482910' },
     { key: '{sender}', label: '发件人全称', example: 'GitHub <noreply@github.com>' },
     { key: '{sender_email}', label: '发件人邮箱', example: 'noreply@github.com' },
     { key: '{date}', label: '邮件时间', example: '2026-11-27 09:30:00' },
@@ -1603,11 +1610,16 @@ const instantTemplateHtmlWarning = computed(() => {
 const renderedNotificationPreviewHtml = computed(() => {
   const mode = form.telegram_parse_mode === 'HTML' ? 'HTML' : 'plain'
   const rawTpl = form.telegram_instant_template.trim() || notificationMeta.value.default_instant_template
+  const sampleRawSubject = 'Your verification code is 482910'
+  const sampleSubject = form.telegram_translate_subject
+    ? `您的验证码是 482910（${sampleRawSubject}）`
+    : sampleRawSubject
   const sampleCtx: Record<string, string> = {
     group: '示例分组',
     email: 'demo@outlook.com',
     folder: '收件箱',
-    subject: 'Your verification code is 482910',
+    subject: sampleSubject,
+    subject_raw: sampleRawSubject,
     sender: 'EasyMail Bot <noreply@easymail.local>',
     sender_email: 'noreply@easymail.local',
     date: '2026-11-27 09:30:00',
