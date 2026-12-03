@@ -10,7 +10,7 @@ RUN npm run build
 
 FROM python:3.12-slim
 
-ARG APP_VERSION=0.2.0
+ARG APP_VERSION=0.2.1
 ARG BUILD_TYPE=release
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -24,7 +24,8 @@ RUN groupadd -g 1000 easymail \
     && useradd -u 1000 -g 1000 -m -s /bin/sh easymail
 
 COPY backend/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt
 
 COPY backend/app ./app
 COPY backend/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

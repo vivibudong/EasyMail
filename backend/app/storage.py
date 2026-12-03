@@ -111,6 +111,14 @@ class SqliteStorage:
                 CREATE INDEX IF NOT EXISTS idx_mail_cache_date_value
                 ON mail_cache(date_value DESC);
 
+                CREATE TABLE IF NOT EXISTS graph_delta_state (
+                    account_email TEXT NOT NULL,
+                    folder_id TEXT NOT NULL,
+                    delta_link TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (account_email, folder_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS refresh_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at TEXT NOT NULL,
@@ -443,6 +451,10 @@ class SqliteStorage:
                 "DELETE FROM accounts WHERE email = ?",
                 [(item,) for item in cleaned],
             )
+            connection.executemany(
+                "DELETE FROM graph_delta_state WHERE account_email = ?",
+                [(item,) for item in cleaned],
+            )
 
     def rename_account(self, old_email: str, account: MailAccount) -> None:
         now = self._utc_now_iso()
@@ -450,6 +462,7 @@ class SqliteStorage:
         with self._connect() as connection:
             if old_email != account.email:
                 connection.execute("DELETE FROM accounts WHERE email = ?", (old_email,))
+                connection.execute("DELETE FROM graph_delta_state WHERE account_email = ?", (old_email,))
             connection.execute(
                 """
                 INSERT INTO accounts(email, payload, updated_at)
@@ -667,6 +680,10 @@ class SqliteStorage:
                 "DELETE FROM mail_cache WHERE account_email = ?",
                 (email_addr,),
             )
+            connection.execute(
+                "DELETE FROM graph_delta_state WHERE account_email = ?",
+                (email_addr,),
+            )
 
     def delete_mail_items(self, local_keys: list[str]) -> None:
         keys = [str(key).strip() for key in local_keys if str(key).strip()]
@@ -681,6 +698,54 @@ class SqliteStorage:
     def clear_mail_cache(self) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM mail_cache")
+            connection.execute("DELETE FROM graph_delta_state")
+
+    # ---- Graph Delta Sync State ----
+
+    def load_graph_delta_links(self, email_addr: str) -> dict[str, str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT folder_id, delta_link FROM graph_delta_state WHERE account_email = ?",
+                (email_addr,),
+            ).fetchall()
+        return {str(row["folder_id"]): str(row["delta_link"]) for row in rows if row["delta_link"]}
+
+    def save_graph_delta_links(self, email_addr: str, links: dict[str, str]) -> None:
+        if not links:
+            return
+        now = self._utc_now_iso()
+        with self._connect() as connection:
+            for folder_id, delta_link in links.items():
+                fid = str(folder_id or "").strip()
+                link = str(delta_link or "").strip()
+                if not fid:
+                    continue
+                if not link:
+                    connection.execute(
+                        "DELETE FROM graph_delta_state WHERE account_email = ? AND folder_id = ?",
+                        (email_addr, fid),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        INSERT INTO graph_delta_state(account_email, folder_id, delta_link, updated_at)
+                        VALUES(?, ?, ?, ?)
+                        ON CONFLICT(account_email, folder_id) DO UPDATE SET
+                            delta_link = excluded.delta_link,
+                            updated_at = excluded.updated_at
+                        """,
+                        (email_addr, fid, link, now),
+                    )
+
+    def clear_graph_delta_links(self, email_addr: Optional[str] = None) -> None:
+        with self._connect() as connection:
+            if email_addr:
+                connection.execute(
+                    "DELETE FROM graph_delta_state WHERE account_email = ?",
+                    (email_addr,),
+                )
+            else:
+                connection.execute("DELETE FROM graph_delta_state")
 
     def clear_read_state(self) -> None:
         with self._connect() as connection:

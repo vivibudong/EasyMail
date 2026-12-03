@@ -64,23 +64,22 @@ services:
     volumes:
       - ./data:/app/data
     ports:
-      - "3000:8000"
+      - "127.0.0.1:3000:8000"
 ```
 
 ```bash
 docker compose up -d && docker compose logs -f
 ```
 
-首次启动日志会打印一次默认管理员邮箱与密码，请登录后在后台安全设置中及时修改；如通过域名反向代理访问，建议在 `environment` 中配置：
+首次启动日志会打印一次默认管理员邮箱与密码，请登录后在后台安全设置中及时修改。默认配置仅监听本机 `127.0.0.1:3000`，**生产环境强烈建议通过 Nginx / OpenResty / Caddy 等反向代理提供 HTTPS 访问**（避免明文 HTTP 传输登录凭证与会话 Cookie），并在 `environment` 中配置：
 
 - `CORS_ORIGINS`: 你的对外访问域名（例如 `https://mail.example.com`）
-- `PUBLIC_URL`: 你的对外 HTTPS 地址（供远程 MCP / OAuth 2.1 元数据使用）
-- `TRUST_PROXY`: `true`（仅在 Nginx / Caddy / OpenResty 等可信反代后开启，用于登录限流准确识别客户端 IP）
-- `EASYMAIL_MASTER_KEY`: 可选，指定 32 字节 Base64/Hex 主密钥；未设置时会自动生成并保存至 `./data/master.key`（`0600`），请务必妥善备份该密钥文件。
+- `PUBLIC_URL`: 你的对外 HTTPS 地址（供远程 MCP / OAuth 2.1 元数据与自动 `Secure` Cookie 使用）
+- `TRUST_PROXY`: `true`（仅在可信反代后开启，用于登录限流准确识别客户端 IP）
+- `COOKIE_SECURE`: 默认 `auto`（检测到 HTTPS / 反代 HTTPS 自动启用 `Secure` Cookie），生产 HTTPS 环境可显式设为 `true`
+- `EASYMAIL_MASTER_KEY`: 推荐通过独立 `.env`（权限 `0600`）注入 32 字节 Base64/Hex 主密钥，实现密钥与 `./data` 目录物理分离；未设置时会自动生成并保存至 `./data/master.key`（`0600`），请务必妥善备份。
 
-启动后访问：
-
-- `http://IP:3000`
+本机调试可直接访问 `http://127.0.0.1:3000`；生产环境请通过反代域名 `https://你的域名` 访问。
 
 ### 2. 版本更新
 

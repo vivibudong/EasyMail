@@ -444,7 +444,7 @@ def normalize_group_receive_intervals(values: object) -> dict[str, int]:
         if minutes <= 0:
             cleaned[name] = 0
         else:
-            cleaned[name] = max(30, min(10080, minutes))
+            cleaned[name] = max(1, min(10080, minutes))
     return cleaned
 
 

@@ -499,7 +499,10 @@ def test_code_replay_and_api_token_mcp_and_revoke(isolated_env):
     assert mcp_api.json()["result"]["structuredContent"]["total_accounts"] == 3
 
 
-def test_ssrf_net_guard_blocks_internal_targets():
+def test_ssrf_net_guard_blocks_internal_targets(monkeypatch):
+    import socket
+    from app.proxy_support import ProxyConfig
+
     with pytest.raises(OutboundError):
         parse_outbound_url("http://example.com/meta.json", https_only=True)
     with pytest.raises(OutboundError):
@@ -512,3 +515,14 @@ def test_ssrf_net_guard_blocks_internal_targets():
     ]:
         with pytest.raises(OutboundError):
             safe_fetch(blocked_url, https_only=True, allow_private=False, timeout=2.0)
+
+    # Proxy mode MUST ALSO reject domains that resolve to private/reserved IPs!
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "rebind.evil.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    dummy_proxy = ProxyConfig(id=1, name="p", protocol="socks5", host="127.0.0.1", port=1080)
+    with pytest.raises(OutboundError, match="内网或保留地址"):
+        safe_fetch("https://rebind.evil.test/oauth-client.json", https_only=True, allow_private=False, proxy=dummy_proxy)

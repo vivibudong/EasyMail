@@ -152,6 +152,7 @@ class MailManager:
             if isinstance(raw_group_runs, dict)
             else {}
         )
+        self._last_fast_schedule_log_at = 0.0
 
         self.settings.custom_groups = self._sort_groups(self.settings.custom_groups)
         self.settings.custom_tags = self._sort_tags(self.settings.custom_tags)
@@ -2897,9 +2898,9 @@ class MailManager:
     def _effective_group_receive_interval(self, group_name: str, settings: AppSettings) -> int:
         if group_name in settings.auto_receive_group_intervals:
             val = int(settings.auto_receive_group_intervals[group_name])
-            return 0 if val <= 0 else max(30, val)
+            return 0 if val <= 0 else max(1, min(10080, val))
         val = int(settings.auto_receive_interval_minutes)
-        return 0 if val <= 0 else max(30, val)
+        return 0 if val <= 0 else max(30, min(10080, val))
 
     def scheduler_worker(self) -> None:
         while not self.scheduler_stop.is_set():
@@ -2929,6 +2930,7 @@ class MailManager:
                     total_queued = 0
                     total_skipped_failed = 0
                     triggered_groups: list[str] = []
+                    has_slow_group = False
                     for group_name in group_names:
                         group_accounts = accounts_by_group.get(group_name, [])
                         if not group_accounts:
@@ -2949,6 +2951,8 @@ class MailManager:
                             eligible = group_accounts
                         self.last_group_auto_receive_at[group_name] = now
                         scheduled_any = True
+                        if interval_minutes >= 10:
+                            has_slow_group = True
                         if eligible:
                             self.start_receive_batch(
                                 eligible,
@@ -2963,19 +2967,23 @@ class MailManager:
                         self.last_auto_receive_run_at = now
                         self._persist_scheduler_state()
                     if total_queued > 0 or total_skipped_failed > 0:
-                        self.log_event(
-                            "info",
-                            "scheduler",
-                            "auto_receive",
-                            "scheduled",
-                            "触发分组定时收件",
-                            {
-                                "groups": triggered_groups,
-                                "queued": total_queued,
-                                "skipped_failed": total_skipped_failed,
-                                "incremental": settings.auto_receive_incremental,
-                            },
-                        )
+                        should_log_schedule = has_slow_group or (now - self._last_fast_schedule_log_at >= 900)
+                        if should_log_schedule:
+                            if not has_slow_group:
+                                self._last_fast_schedule_log_at = now
+                            self.log_event(
+                                "info",
+                                "scheduler",
+                                "auto_receive",
+                                "scheduled",
+                                "触发分组定时收件",
+                                {
+                                    "groups": triggered_groups,
+                                    "queued": total_queued,
+                                    "skipped_failed": total_skipped_failed,
+                                    "incremental": settings.auto_receive_incremental,
+                                },
+                            )
                 if (
                     settings.backup_enabled
                     and settings.backup_interval_minutes > 0
@@ -2985,7 +2993,7 @@ class MailManager:
                 self.flush_mail_summary_notifications()
             except Exception:
                 pass
-            self.scheduler_stop.wait(30)
+            self.scheduler_stop.wait(10)
 
     def login_worker(self) -> None:
         while True:
@@ -3046,13 +3054,19 @@ class MailManager:
                         existing_keys = {item.local_key for item in existing_mails}
                     self._emit_event("queue_updated", {"email": account.email, "status": "收信中"})
                     proxy = self.resolve_account_proxy(account)
+                    delta_links = self.storage.load_graph_delta_links(account.email) if incremental else {}
+                    updated_delta_links: dict[str, str] = {}
                     with use_proxy(proxy):
                         unseen, mails, message = fetch_mails_once(
                             account,
                             local_read_keys,
                             existing_mails,
                             incremental=incremental,
+                            delta_links=delta_links,
+                            updated_delta_links=updated_delta_links,
                         )
+                    if "成功" in message and updated_delta_links:
+                        self.storage.save_graph_delta_links(account.email, updated_delta_links)
                     with self.lock:
                         account.mails = mails
                         self._deduplicate_account_mails(account)

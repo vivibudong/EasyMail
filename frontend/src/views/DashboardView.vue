@@ -169,7 +169,19 @@
 
               <div v-if="selectedAccount" class="pane-status">
                 <div class="flex items-center justify-between gap-2">
-                  <span class="truncate font-medium text-gray-700 dark:text-dark-200">{{ selectedAccount.email }}</span>
+                  <div class="flex min-w-0 items-center gap-1">
+                    <span class="truncate font-medium text-gray-700 dark:text-dark-200">{{ selectedAccount.email }}</span>
+                    <span
+                      v-if="isImapModeAccount(selectedAccount)"
+                      role="button"
+                      tabindex="0"
+                      title="当前仍为 IMAP 模式，建议升级为 Graph API 管理（更快更稳且支持 Delta 增量同步），点击立即进行 Graph 重新授权"
+                      class="inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full bg-red-500 text-[9px] font-bold leading-none text-white transition-transform hover:scale-110 hover:bg-red-600"
+                      @click.stop="startGraphReauthForEmail(selectedAccount.email)"
+                    >
+                      !
+                    </span>
+                  </div>
                   <span class="shrink-0 text-[10px]">{{ selectedAccount.auth_method || '-' }} · {{ selectedAccount.status }}</span>
                 </div>
                 <div
@@ -206,8 +218,20 @@
                     :style="{ backgroundColor: account.flag_color || '#CBD5E1' }"
                   ></span>
                   <div class="min-w-0 flex-1 text-left">
-                    <div class="truncate text-[12px] font-medium" :class="statusTextClass(account.status)">
-                      {{ account.index }}. {{ account.email }}
+                    <div class="flex min-w-0 items-center gap-1">
+                      <span class="truncate text-[12px] font-medium" :class="statusTextClass(account.status)">
+                        {{ account.index }}. {{ account.email }}
+                      </span>
+                      <span
+                        v-if="isImapModeAccount(account)"
+                        role="button"
+                        tabindex="0"
+                        title="当前仍为 IMAP 模式，建议升级为 Graph API 管理（更快更稳且支持 Delta 增量同步），点击立即进行 Graph 重新授权"
+                        class="inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full bg-red-500 text-[9px] font-bold leading-none text-white transition-transform hover:scale-110 hover:bg-red-600"
+                        @click.stop="startGraphReauthForEmail(account.email)"
+                      >
+                        !
+                      </span>
                     </div>
                     <div class="mt-0.5 flex items-center gap-1.5 text-[10px] text-gray-500 dark:text-dark-400">
                       <span>{{ account.group_name }}</span>
@@ -2963,6 +2987,11 @@ function openTagContextMenu(event: MouseEvent, tag: TagOption) {
     name: tag.key,
     submenu_side: 'right',
   }
+}
+
+function isImapModeAccount(account: MailAccountSummary) {
+  const method = String(account.auth_method || '').trim()
+  return Boolean(method && method !== '-' && method !== 'Graph API')
 }
 
 function statusTextClass(status: string) {

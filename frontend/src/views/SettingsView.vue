@@ -564,16 +564,16 @@
                 </label>
                 <label class="inline-flex items-center gap-2">
                   <input v-model="form.auto_receive_incremental" type="checkbox" />
-                  启用安全增量拉取（15 分钟重叠窗口 + IMAP UID 增量，不漏件）
+                  启用安全增量拉取（Graph 自动走 messages/delta 增量游标 + IMAP UID 增量，不漏件）
                 </label>
               </div>
             </div>
 
             <div class="space-y-2">
-              <div class="flex items-center justify-between gap-2">
-                <span class="input-label mb-0">按分组独立设置收件间隔</span>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="input-label mb-0">按分组独立设置收件间隔（最低支持 1 分钟，0 表示仅手动）</span>
                 <span class="text-xs text-gray-500 dark:text-dark-400">
-                  留空则跟随默认间隔（{{ form.auto_receive_interval_minutes <= 0 ? '永不自动收件' : `每 ${form.auto_receive_interval_minutes} 分钟` }}）
+                  留空则跟随默认间隔（{{ form.auto_receive_interval_minutes <= 0 ? '永不自动收件' : `每 ${form.auto_receive_interval_minutes} 分钟` }}）；1~5 分钟高频建议仅用于 ≤100 账号的重点/私有分组
                 </span>
               </div>
               <div class="overflow-x-auto rounded-2xl border border-gray-100 dark:border-dark-700">
@@ -610,7 +610,8 @@
                           class="input w-32 py-1.5 text-xs"
                           type="number"
                           min="0"
-                          step="5"
+                          max="10080"
+                          step="1"
                           placeholder="跟随默认"
                           :value="getGroupReceiveIntervalInput(group.name)"
                           @input="onGroupReceiveIntervalInput(group.name, ($event.target as HTMLInputElement).value)"
@@ -1947,8 +1948,10 @@ function normalizeGroupReceiveInterval(groupName: string) {
   const val = Number(map[groupName])
   if (!Number.isFinite(val) || val <= 0) {
     map[groupName] = 0
-  } else if (val < 30) {
-    map[groupName] = 30
+  } else if (val < 1) {
+    map[groupName] = 1
+  } else if (val > 10080) {
+    map[groupName] = 10080
   } else {
     map[groupName] = Math.round(val)
   }
@@ -1961,8 +1964,12 @@ function describeGroupReceivePolicy(groupName: string) {
   if (!Number.isFinite(effective) || effective <= 0) {
     return hasCustom ? '永不自动收件（仅手动）' : '跟随默认（永不自动收件）'
   }
-  const safeVal = Math.max(30, Math.round(effective))
-  return hasCustom ? `每 ${safeVal} 分钟自动收件` : `跟随默认（每 ${safeVal} 分钟）`
+  if (hasCustom) {
+    const safeVal = Math.max(1, Math.min(10080, Math.round(effective)))
+    return safeVal < 10 ? `每 ${safeVal} 分钟自动收件（高频 Delta 增量）` : `每 ${safeVal} 分钟自动收件`
+  }
+  const safeVal = Math.max(30, Math.min(10080, Math.round(effective)))
+  return `跟随默认（每 ${safeVal} 分钟）`
 }
 
 async function handleToggleApiToken(item: ApiTokenItem) {

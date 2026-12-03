@@ -426,18 +426,29 @@ def _graph_api_request(
     json_body: Optional[dict[str, Any]] = None,
     timeout: int = 20,
     raw_bytes: bool = False,
+    extra_headers: Optional[dict[str, str]] = None,
 ) -> tuple[Any, int, dict[str, str], str]:
-    normalized_path = path.replace(" ", "%20")
+    raw_path = str(path or "").strip()
+    if raw_path.startswith("https://"):
+        if not raw_path.startswith("https://graph.microsoft.com/"):
+            return None, 400, {}, "REJECTED_NON_GRAPH_URL"
+        target_url = raw_path.replace(" ", "%20")
+    else:
+        normalized_path = raw_path.replace(" ", "%20")
+        target_url = f"{GRAPH_BASE_URL}{normalized_path}"
     data_bytes = None
     if json_body is not None:
         data_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
     request = Request(
-        f"{GRAPH_BASE_URL}{normalized_path}",
+        target_url,
         data=data_bytes,
         method=method.upper(),
     )
     request.add_header("Authorization", f"Bearer {access_token}")
     request.add_header("Accept", "*/*" if raw_bytes else "application/json")
+    if extra_headers:
+        for hdr_k, hdr_v in extra_headers.items():
+            request.add_header(hdr_k, hdr_v)
     if data_bytes is not None:
         request.add_header("Content-Type", "application/json; charset=utf-8")
     try:
@@ -644,9 +655,176 @@ def _graph_folder_candidates() -> list[tuple[str, str]]:
     ]
 
 
+def _graph_hot_folder_candidates() -> list[tuple[str, str]]:
+    """High-frequency delta sync checks Inbox + Junk (OTPs frequently land in Junk)."""
+    return [
+        ("inbox", "收件箱"),
+        ("junkemail", "垃圾邮件"),
+    ]
+
+
 def _shanghai_to_utc_iso(value: dt.datetime) -> str:
     aware = value.replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(dt.timezone.utc)
     return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_delta_cursor_expired(status_code: int, err: str) -> bool:
+    if status_code == 410:
+        return True
+    lowered = str(err or "").lower()
+    return (
+        "syncstatenotfound" in lowered
+        or "syncstateinvalid" in lowered
+        or "resyncrequired" in lowered
+    )
+
+
+def _build_initial_graph_delta_path(folder_id: str, latest_dt: Optional[dt.datetime]) -> str:
+    if latest_dt is not None and latest_dt > dt.datetime(1971, 1, 1):
+        cutoff = latest_dt - dt.timedelta(minutes=15)
+    else:
+        cutoff = dt.datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None) - dt.timedelta(days=30)
+    iso_utc = _shanghai_to_utc_iso(cutoff)
+    return (
+        f"/me/mailFolders/{quote(folder_id)}/messages/delta"
+        "?$select=id,subject,from,receivedDateTime,isRead,flag,hasAttachments"
+        "&$orderby=receivedDateTime%20desc"
+        f"&$filter={quote(f'receivedDateTime ge {iso_utc}', safe='')}"
+    )
+
+
+def _fetch_graph_folder_delta(
+    folder_id: str,
+    access_token: str,
+    saved_delta_link: str,
+    latest_dt: Optional[dt.datetime],
+    *,
+    max_pages: int = 8,
+) -> tuple[Optional[list[dict]], Optional[str], bool]:
+    """
+    Fetch incremental changes for a single folder using Microsoft Graph /messages/delta.
+    Returns (items_or_none, new_delta_link_or_none, used_delta_ok).
+    Automatically resets and retries once if an existing delta cursor expired (HTTP 410 / SyncStateNotFound).
+    """
+    using_saved = bool(saved_delta_link and saved_delta_link.startswith("https://graph.microsoft.com/"))
+    url = saved_delta_link if using_saved else _build_initial_graph_delta_path(folder_id, latest_dt)
+    retried_expired = False
+    collected: list[dict] = []
+    new_delta_link: Optional[str] = None
+    pages = 0
+
+    while url and pages < max_pages:
+        payload, status_code, _, err = _graph_api_request(
+            url,
+            access_token,
+            method="GET",
+            timeout=20,
+            extra_headers={"Prefer": "odata.maxpagesize=50"},
+        )
+        if payload is None or status_code >= 400:
+            if using_saved and not retried_expired and _is_delta_cursor_expired(status_code, err):
+                retried_expired = True
+                using_saved = False
+                collected.clear()
+                new_delta_link = None
+                pages = 0
+                url = _build_initial_graph_delta_path(folder_id, latest_dt)
+                continue
+            return None, None, False
+
+        pages += 1
+        page_items = payload.get("value", [])
+        if isinstance(page_items, list):
+            for entry in page_items:
+                if isinstance(entry, dict):
+                    collected.append(entry)
+
+        next_link = str(payload.get("@odata.nextLink") or "").strip()
+        delta_link = str(payload.get("@odata.deltaLink") or "").strip()
+        if next_link.startswith("https://graph.microsoft.com/"):
+            url = next_link
+            continue
+        if delta_link.startswith("https://graph.microsoft.com/"):
+            new_delta_link = delta_link
+        url = ""
+        break
+
+    # If stream was truncated by max_pages before reaching deltaLink, keep items but do not store partial cursor
+    return collected, new_delta_link, True
+
+
+def _apply_graph_message_item(
+    account: MailAccount,
+    folder_id: str,
+    folder_name: str,
+    message_item: dict,
+    existing_by_key: dict[str, MailItem],
+    local_read_keys: Optional[set[str]],
+) -> None:
+    remote_id = str(message_item.get("id", "")).strip()
+    if not remote_id:
+        return
+    local_key = f"{account.email}|graph|{folder_id}|{remote_id}"
+    if "@removed" in message_item:
+        existing_by_key.pop(local_key, None)
+        return
+
+    flag_obj = message_item.get("flag")
+    has_flag_field = isinstance(flag_obj, dict)
+    is_starred_val = str(flag_obj.get("flagStatus") or "").lower() == "flagged" if has_flag_field else False
+
+    if local_key in existing_by_key:
+        existing_item = existing_by_key[local_key]
+        existing_item.folder = folder_name
+        if "receivedDateTime" in message_item:
+            received_at = str(message_item.get("receivedDateTime", "")).strip()
+            if received_at:
+                date_value = parse_email_date(received_at)
+                existing_item.date_value = date_value
+                existing_item.date_text = format_shanghai_time(date_value)
+        if "subject" in message_item and message_item.get("subject") is not None:
+            existing_item.subject = str(message_item.get("subject") or "(无主题)")
+        if "hasAttachments" in message_item and bool(message_item.get("hasAttachments", False)):
+            existing_item.has_attachments = True
+        if has_flag_field:
+            existing_item.is_starred = is_starred_val
+        if "isRead" in message_item:
+            if local_read_keys and local_key in local_read_keys:
+                existing_item.is_unread = False
+            else:
+                existing_item.is_unread = not bool(message_item.get("isRead", False))
+        return
+
+    received_at = str(message_item.get("receivedDateTime", "")).strip()
+    date_value = parse_email_date(received_at)
+    has_att = bool(message_item.get("hasAttachments", False))
+    sender_name = ""
+    sender_address = ""
+    from_payload = message_item.get("from", {})
+    if isinstance(from_payload, dict):
+        email_address = from_payload.get("emailAddress", {})
+        if isinstance(email_address, dict):
+            sender_name = str(email_address.get("name") or "")
+            sender_address = str(email_address.get("address") or "")
+    is_unread = not bool(message_item.get("isRead", False))
+    if local_read_keys and local_key in local_read_keys:
+        is_unread = False
+    new_item = MailItem(
+        account_email=account.email,
+        msg_id=remote_id.encode(),
+        folder=folder_name,
+        local_key=local_key,
+        subject=str(message_item.get("subject") or "(无主题)"),
+        from_text=format_sender_display(sender_name, sender_address),
+        date_text=format_shanghai_time(date_value),
+        date_value=date_value,
+        source="graph",
+        is_unread=is_unread,
+        is_starred=is_starred_val,
+        body_text="",
+        has_attachments=has_att,
+    )
+    existing_by_key[local_key] = new_item
 
 
 def fetch_mails_via_graph(
@@ -655,6 +833,8 @@ def fetch_mails_via_graph(
     existing_mails: Optional[list[MailItem]],
     *,
     incremental: bool = False,
+    delta_links: Optional[dict[str, str]] = None,
+    updated_delta_links: Optional[dict[str, str]] = None,
 ) -> tuple[int, list[MailItem], str]:
     access_token, message = get_graph_access_token(account)
     if not access_token:
@@ -669,8 +849,36 @@ def fetch_mails_via_graph(
                     prev = folder_latest_dt.get(item.folder)
                     if prev is None or item.date_value > prev:
                         folder_latest_dt[item.folder] = item.date_value
+
+    folders_to_scan = _graph_hot_folder_candidates() if incremental else _graph_folder_candidates()
     successful_folder_requests = 0
-    for folder_id, folder_name in _graph_folder_candidates():
+    used_delta_any = False
+    for folder_id, folder_name in folders_to_scan:
+        if incremental:
+            saved_cursor = (delta_links or {}).get(folder_id, "")
+            delta_items, next_cursor, delta_ok = _fetch_graph_folder_delta(
+                folder_id,
+                access_token,
+                saved_cursor,
+                folder_latest_dt.get(folder_name),
+            )
+            if delta_ok and delta_items is not None:
+                successful_folder_requests += 1
+                used_delta_any = True
+                for message_item in delta_items:
+                    _apply_graph_message_item(
+                        account,
+                        folder_id,
+                        folder_name,
+                        message_item,
+                        existing_by_key,
+                        local_read_keys,
+                    )
+                if updated_delta_links is not None and next_cursor:
+                    updated_delta_links[folder_id] = next_cursor
+                continue
+
+        # Full scan or fallback when Graph /messages/delta is unavailable for a folder
         filter_clause = ""
         if incremental:
             latest_dt = folder_latest_dt.get(folder_name)
@@ -681,17 +889,16 @@ def fetch_mails_via_graph(
         path = (
             f"/me/mailFolders/{quote(folder_id)}/messages"
             "?$top=50"
-            "&$select=id,subject,from,receivedDateTime,isRead,hasAttachments"
+            "&$select=id,subject,from,receivedDateTime,isRead,flag,hasAttachments"
             "&$orderby=receivedDateTime desc"
             f"{filter_clause}"
         )
         payload, error = _graph_request_json(path, access_token)
         if payload is None and filter_clause:
-            # Fallback to unfiltered query if Graph rejects $filter
             fallback_path = (
                 f"/me/mailFolders/{quote(folder_id)}/messages"
                 "?$top=50"
-                "&$select=id,subject,from,receivedDateTime,isRead,hasAttachments"
+                "&$select=id,subject,from,receivedDateTime,isRead,flag,hasAttachments"
                 "&$orderby=receivedDateTime desc"
             )
             payload, error = _graph_request_json(fallback_path, access_token)
@@ -702,60 +909,25 @@ def fetch_mails_via_graph(
         if not isinstance(messages, list):
             continue
         for message_item in messages:
-            remote_id = str(message_item.get("id", "")).strip()
-            if not remote_id:
-                continue
-            local_key = f"{account.email}|graph|{folder_id}|{remote_id}"
-            received_at = str(message_item.get("receivedDateTime", "")).strip()
-            date_value = parse_email_date(received_at)
-            has_att = bool(message_item.get("hasAttachments", False))
-            if local_key in existing_by_key:
-                existing_item = existing_by_key[local_key]
-                existing_item.folder = folder_name
-                existing_item.date_value = date_value
-                existing_item.date_text = format_shanghai_time(date_value)
-                if has_att:
-                    existing_item.has_attachments = True
-                if local_read_keys and local_key in local_read_keys:
-                    existing_item.is_unread = False
-                else:
-                    existing_item.is_unread = not bool(message_item.get("isRead", False))
-                continue
-            sender_name = ""
-            sender_address = ""
-            from_payload = message_item.get("from", {})
-            if isinstance(from_payload, dict):
-                email_address = from_payload.get("emailAddress", {})
-                if isinstance(email_address, dict):
-                    sender_name = str(email_address.get("name") or "")
-                    sender_address = str(email_address.get("address") or "")
-            is_unread = not bool(message_item.get("isRead", False))
-            if local_read_keys and local_key in local_read_keys:
-                is_unread = False
-            new_item = MailItem(
-                account_email=account.email,
-                msg_id=remote_id.encode(),
-                folder=folder_name,
-                local_key=local_key,
-                subject=str(message_item.get("subject") or "(无主题)"),
-                from_text=format_sender_display(sender_name, sender_address),
-                date_text=format_shanghai_time(date_value),
-                date_value=date_value,
-                source="graph",
-                is_unread=is_unread,
-                body_text="",
-                has_attachments=has_att,
-            )
-            existing_by_key[local_key] = new_item
+            if isinstance(message_item, dict):
+                _apply_graph_message_item(
+                    account,
+                    folder_id,
+                    folder_name,
+                    message_item,
+                    existing_by_key,
+                    local_read_keys,
+                )
     if successful_folder_requests == 0:
         return 0, existing_mails or [], "Graph API 未获取到可用邮件，已回退 IMAP"
     merged = list(existing_by_key.values())
     merged.sort(key=lambda item: item.date_value, reverse=True)
     merged_unseen_total = sum(1 for item in merged if item.is_unread)
     account.auth_method = "Graph API"
+    suffix = "（Delta增量）" if used_delta_any else ""
     if not merged:
-        return 0, [], "Graph收信成功（0封邮件）"
-    return merged_unseen_total, merged, "Graph收信成功"
+        return 0, [], f"Graph收信成功{suffix}（0封邮件）"
+    return merged_unseen_total, merged, f"Graph收信成功{suffix}"
 
 
 def build_auth_candidates(account: MailAccount) -> list[tuple[str, str, str]]:
@@ -919,6 +1091,8 @@ def fetch_mails_once(
     existing_mails: Optional[list[MailItem]],
     *,
     incremental: bool = False,
+    delta_links: Optional[dict[str, str]] = None,
+    updated_delta_links: Optional[dict[str, str]] = None,
 ) -> tuple[int, list[MailItem], str]:
     prefer_imap_first = (
         account.auth_method not in {"", "-", "Graph API"}
@@ -930,6 +1104,8 @@ def fetch_mails_once(
             local_read_keys,
             existing_mails,
             incremental=incremental,
+            delta_links=delta_links,
+            updated_delta_links=updated_delta_links,
         )
         if "成功" in graph_message:
             return graph_unseen, graph_mails, graph_message
@@ -941,6 +1117,8 @@ def fetch_mails_once(
                 local_read_keys,
                 existing_mails,
                 incremental=incremental,
+                delta_links=delta_links,
+                updated_delta_links=updated_delta_links,
             )
             if "成功" in graph_message:
                 return graph_unseen, graph_mails, graph_message

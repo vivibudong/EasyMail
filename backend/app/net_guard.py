@@ -148,6 +148,9 @@ def safe_fetch(
     conn: Optional[http.client.HTTPConnection] = None
     try:
         if proxy is not None:
+            if not allow_private:
+                # Validate DNS resolution against private/reserved CIDRs even in proxy mode to prevent domain SSRF
+                resolve_public_ip(host, port, allow_private=False)
             raw_sock = open_proxy_socket(proxy, host, port, timeout=timeout)
             if scheme == "https":
                 ctx = ssl.create_default_context()
