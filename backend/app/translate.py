@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import html as html_lib
+from html.parser import HTMLParser
 import json
 import re
 import urllib.error
@@ -485,3 +487,218 @@ def translate_text_to_chinese(
                     f"{normalized_provider} 失败: {custom_exc}；降级免费源也失败: {fallback_exc}"
                 ) from custom_exc
         raise
+
+
+_HTML_SKIP_TAGS = {"script", "style", "pre", "code", "noscript", "svg", "math"}
+_HTML_VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+_TRANSLATABLE_TEXT_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF]{2,}")
+_URL_ONLY_RE = re.compile(r"^\s*(?:https?://\S+|mailto:\S+|\S+@\S+\.\S+)\s*$", re.IGNORECASE)
+
+
+class _HtmlSegmentCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.tokens: list[tuple[str, str]] = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        raw = self.get_starttag_text() or f"<{tag}>"
+        self.tokens.append(("raw", raw))
+        if tag.lower() in _HTML_SKIP_TAGS and tag.lower() not in _HTML_VOID_TAGS:
+            self.skip_depth += 1
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        raw = self.get_starttag_text() or f"<{tag} />"
+        self.tokens.append(("raw", raw))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in _HTML_SKIP_TAGS and self.skip_depth > 0:
+            self.skip_depth -= 1
+        self.tokens.append(("raw", f"</{tag}>"))
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0:
+            self.tokens.append(("raw", data))
+            return
+        self.tokens.append(("text", data))
+
+    def handle_entityref(self, name: str) -> None:
+        if self.skip_depth > 0:
+            self.tokens.append(("raw", f"&{name};"))
+        else:
+            self.tokens.append(("text", html_lib.unescape(f"&{name};")))
+
+    def handle_charref(self, name: str) -> None:
+        if self.skip_depth > 0:
+            self.tokens.append(("raw", f"&#{name};"))
+        else:
+            self.tokens.append(("text", html_lib.unescape(f"&#{name};")))
+
+    def handle_comment(self, data: str) -> None:
+        self.tokens.append(("raw", f"<!--{data}-->"))
+
+    def handle_decl(self, decl: str) -> None:
+        self.tokens.append(("raw", f"<!{decl}>"))
+
+
+def _merge_adjacent_text_tokens(tokens: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    merged: list[tuple[str, str]] = []
+    for kind, val in tokens:
+        if kind == "text" and merged and merged[-1][0] == "text":
+            merged[-1] = ("text", merged[-1][1] + val)
+        else:
+            merged.append((kind, val))
+    return merged
+
+
+def _should_translate_html_segment(text: str) -> bool:
+    stripped = text.strip()
+    if len(stripped) < 2:
+        return False
+    if _URL_ONLY_RE.match(stripped):
+        return False
+    if not _TRANSLATABLE_TEXT_RE.search(stripped):
+        return False
+    # Skip segments already overwhelmingly Chinese
+    han_count = len(re.findall(r"[\u4e00-\u9fff]", stripped))
+    if han_count >= 4 and han_count / max(1, len(stripped)) >= 0.45:
+        return False
+    return True
+
+
+def translate_html_to_chinese(
+    raw_html: str,
+    *,
+    provider: str = "free",
+    api_key: str = "",
+    model: str = "",
+    fallback_to_free: bool = True,
+    max_total_chars: int = 36000,
+    batch_chars: int = 2400,
+) -> tuple[str, str]:
+    """
+    Layout-preserving HTML translation: extracts translatable text nodes, translates them in
+    batches using the configured engine, and writes translated text back in place while
+    preserving HTML structure, styling, tables, and links.
+    """
+    if not raw_html or not raw_html.strip():
+        raise ValueError("HTML 正文为空，无法翻译")
+
+    parser = _HtmlSegmentCollector()
+    parser.feed(raw_html)
+    parser.close()
+    tokens = _merge_adjacent_text_tokens(parser.tokens)
+
+    # Collect indices of translatable text nodes up to max_total_chars
+    targets: list[tuple[int, str, str, str]] = []  # (token_idx, lead_ws, core, trail_ws)
+    total_chars = 0
+    for idx, (kind, val) in enumerate(tokens):
+        if kind != "text":
+            continue
+        if not _should_translate_html_segment(val):
+            continue
+        m = re.match(r"^(\s*)([\s\S]*?)(\s*)$", val)
+        if not m:
+            continue
+        lead, core, trail = m.group(1), m.group(2), m.group(3)
+        if not core or total_chars + len(core) > max_total_chars:
+            continue
+        targets.append((idx, lead, core, trail))
+        total_chars += len(core)
+
+    if not targets:
+        return raw_html, "noop"
+
+    # Batch translate with unique line-based markers
+    batches: list[list[tuple[int, str, str, str]]] = []
+    current_batch: list[tuple[int, str, str, str]] = []
+    current_len = 0
+    for entry in targets:
+        seg_len = len(entry[2]) + 16
+        if current_batch and (current_len + seg_len > batch_chars or len(current_batch) >= 24):
+            batches.append(current_batch)
+            current_batch = []
+            current_len = 0
+        current_batch.append(entry)
+        current_len += seg_len
+    if current_batch:
+        batches.append(current_batch)
+
+    used_provider = provider
+    translated_map: dict[int, str] = {}
+
+    for batch in batches:
+        if len(batch) == 1:
+            idx, _lead, core, _trail = batch[0]
+            tr, used_provider = translate_text_to_chinese(
+                core,
+                provider=provider,
+                api_key=api_key,
+                model=model,
+                fallback_to_free=fallback_to_free,
+            )
+            translated_map[idx] = tr.strip()
+            continue
+
+        # Join with unique sentinel markers unlikely to be altered by translation engines
+        sentinel_lines = [f"[[EM{i}]] {entry[2]}" for i, entry in enumerate(batch)]
+        joined = "\n".join(sentinel_lines)
+        tr_joined, used_provider = translate_text_to_chinese(
+            joined,
+            provider=provider,
+            api_key=api_key,
+            model=model,
+            fallback_to_free=fallback_to_free,
+        )
+        # Parse markers back
+        marker_matches = list(re.finditer(r"\[\[\s*EM\s*(\d+)\s*\]\]", tr_joined, flags=re.IGNORECASE))
+        parsed_segments: dict[int, str] = {}
+        if len(marker_matches) == len(batch):
+            for pos, match in enumerate(marker_matches):
+                seg_num = int(match.group(1))
+                start = match.end()
+                end = marker_matches[pos + 1].start() if pos + 1 < len(marker_matches) else len(tr_joined)
+                parsed_segments[seg_num] = tr_joined[start:end].strip()
+
+        if len(parsed_segments) == len(batch) and all(i in parsed_segments for i in range(len(batch))):
+            for i, entry in enumerate(batch):
+                translated_map[entry[0]] = parsed_segments[i]
+        else:
+            # Graceful fallback: translate segments individually if engine altered markers
+            for entry in batch:
+                try:
+                    tr_single, used_provider = translate_text_to_chinese(
+                        entry[2],
+                        provider=provider,
+                        api_key=api_key,
+                        model=model,
+                        fallback_to_free=fallback_to_free,
+                    )
+                    translated_map[entry[0]] = tr_single.strip()
+                except Exception:
+                    translated_map[entry[0]] = entry[2]
+
+    # Reconstruct HTML safely escaping translated text nodes
+    out_parts: list[str] = []
+    target_meta = {idx: (lead, trail) for idx, lead, _core, trail in targets}
+    for idx, (kind, val) in enumerate(tokens):
+        if kind == "raw":
+            out_parts.append(val)
+            continue
+        if idx in translated_map:
+            lead, trail = target_meta[idx]
+            tr_text = translated_map[idx]
+            if not tr_text:
+                out_parts.append(html_lib.escape(val))
+                continue
+            kept_lead = "" if _CJK_CHAR_RE.match(tr_text[0]) else lead
+            kept_trail = "" if _CJK_CHAR_RE.match(tr_text[-1]) else trail
+            out_parts.append(html_lib.escape(f"{kept_lead}{tr_text}{kept_trail}"))
+        else:
+            out_parts.append(html_lib.escape(val))
+
+    return "".join(out_parts), used_provider

@@ -19,10 +19,13 @@ EasyMail 是一个基于 `FastAPI + Vue 3` 的多邮箱管理平台，面向 Out
 - **邮件阅读与管理**：支持单封/批量永久删信（同步远端 Graph/IMAP）、批量设为已读、标星、HTML/纯文本切换（默认拦截远程追踪图片）
 - **完整附件下载**：邮件列表自动标注附件图标，详情页支持单个附件下载与多附件一键打包 ZIP 下载（按需拉取，不占用本地数据库空间）
 - **Web 端直接发信**：Outlook / Hotmail OAuth 账号支持通过 Microsoft Graph `Mail.Send` 直接发送邮件（多收件人与抄送，权限不足时一键引导重新授权）
-- **智能验证码提取 & 多引擎翻译**：自动识别并一键复制验证码；内置多通道免费翻译（自动降级）及 DeepL / DeepSeek / OpenAI / 硅基流动 / Google Cloud 官方翻译 API
+- **远程 MCP 服务器与 OAuth 2.1**：内置 Streamable HTTP MCP（`/mcp`）与完整 OAuth 2.1 授权服务器（RFC 9728 / RFC 8414 / PKCE S256 / CIMD / 刷新令牌轮换与重放吊销），支持安全接入 Meta Muse、ChatGPT、Claude、Grok 等 AI 助手（仅开放读信、验证码、收件与整理权限，支持按分组/邮箱与锁定分组隔离，严禁发信与删信）
+- **静态加密与安全加固**：SQLite 与备份中的邮箱凭据、OAuth Token、代理密码及通知/翻译密钥均采用 AES-256-GCM + HKDF-SHA256 静态加密（启动自动平滑迁移旧版明文数据），Web 会话采用 HttpOnly Cookie + 服务端会话版本即时吊销，容器以非 root 用户（UID 1000）运行
+- **多代理与并发收件**：支持按邮箱或按分组配置 HTTP / HTTPS / SOCKS4 / SOCKS5 代理；内置多线程并发登录/收件/正文池与增量 SQLite 写入
+- **智能验证码提取 & 排版保留 HTML 翻译**：自动识别并一键复制验证码；支持纯文本与保留排版的 HTML 邮件全文翻译，内置多通道免费翻译及 DeepL / DeepSeek / OpenAI / 硅基流动 / Google Cloud 官方翻译 API
 - **按分组自动收件与提速同步**：支持按分组独立设置收件间隔（`0` 仅手动，最低 30 分钟）、失败账号自动暂停、Graph/IMAP 增量拉取及 IMAP 批量拉取邮件头
 - **Token 轮换与到期保活**：自动追踪 Refresh Token 轮换与预计到期时间，支持「按到期窗口每日检查」与「固定周期全量刷新」
-- **通知、备份与运维**：支持 Telegram 即时/汇总通知（内置去重防刷屏）、账号定时备份与恢复、结构化日志及 SQLite 自动清理回收
+- **通知、备份与运维**：支持 Telegram 即时/汇总通知（自定义模板、交互式查看正文/翻译/标星/已读/附件、英文主题自动译中并附原文）、加密备份与恢复、结构化日志及 SQLite 自动清理回收
 - **开放 API（`/api/v1`）**：支持细粒度权限 API Key 的创建、启用/禁用与删除，详见 [API 文档](./API_doc.md)
 
 ## 预览
@@ -68,7 +71,12 @@ services:
 docker compose up -d && docker compose logs -f
 ```
 
-首次启动日志会打印一次默认管理员邮箱与密码，请登录后在后台安全设置中及时修改；如通过域名反向代理访问，建议将 `CORS_ORIGINS` 修改为对应访问域名。
+首次启动日志会打印一次默认管理员邮箱与密码，请登录后在后台安全设置中及时修改；如通过域名反向代理访问，建议在 `environment` 中配置：
+
+- `CORS_ORIGINS`: 你的对外访问域名（例如 `https://mail.example.com`）
+- `PUBLIC_URL`: 你的对外 HTTPS 地址（供远程 MCP / OAuth 2.1 元数据使用）
+- `TRUST_PROXY`: `true`（仅在 Nginx / Caddy / OpenResty 等可信反代后开启，用于登录限流准确识别客户端 IP）
+- `EASYMAIL_MASTER_KEY`: 可选，指定 32 字节 Base64/Hex 主密钥；未设置时会自动生成并保存至 `./data/master.key`（`0600`），请务必妥善备份该密钥文件。
 
 启动后访问：
 

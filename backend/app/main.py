@@ -28,13 +28,36 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .auth import create_access_token, get_current_user, security
-from .config import config, update_admin_credentials
+from .auth import (
+    clear_session_cookie,
+    create_access_token,
+    get_current_user,
+    security,
+    set_session_cookie,
+)
+from .config import config, rotate_session_epoch, update_admin_credentials
+from .crypto import mask_secret
 from .imap_logic import TOKEN_ROTATION_ESTIMATED_DAYS, format_shanghai_time
 from .manager import MailManager
-from .models import DEFAULT_IMPORT_DELIMITERS, MailAccount
+from .mcp_server import McpServerService
+from .models import DEFAULT_IMPORT_DELIMITERS, MailAccount, settings_public_summary
+from .oauth_server import McpOAuthManager
+from .routers.mcp import create_mcp_router
+from .routers.oauth import create_oauth_router
+from .routers.proxies import create_proxy_router
+from .security import (
+    MAX_BACKUP_UPLOAD_BYTES,
+    MAX_IMPORT_UPLOAD_BYTES,
+    get_client_ip,
+    login_rate_limiter,
+    read_upload_limited,
+)
 from .storage import SqliteStorage
-from .translate import get_public_translate_providers, translate_text_to_chinese
+from .translate import (
+    get_public_translate_providers,
+    translate_html_to_chinese,
+    translate_text_to_chinese,
+)
 
 GRAPH_REAUTH_SCOPE = (
     "offline_access openid profile "
@@ -57,11 +80,12 @@ API_SCOPES = {
     "task:backup",
     "notify:send",
     "read:logs",
-    "admin:tokens",
 }
 
 storage = SqliteStorage(config.data_dir)
 manager = MailManager(storage)
+oauth_manager = McpOAuthManager(storage)
+mcp_service = McpServerService(manager, oauth_manager)
 version_cache: dict[str, object] = {"expires_at": 0.0, "payload": None}
 
 if config.generated_credentials:
@@ -75,7 +99,7 @@ class SelectiveGZipMiddleware:
         self.gzip_app = GZipMiddleware(app_asgi, minimum_size=minimum_size)
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") == "http" and scope.get("path") == "/api/events":
+        if scope.get("type") == "http" and scope.get("path") in {"/api/events", "/mcp"}:
             await self.app(scope, receive, send)
             return
         await self.gzip_app(scope, receive, send)
@@ -90,6 +114,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(create_oauth_router(oauth_manager, manager))
+app.include_router(create_mcp_router(mcp_service, oauth_manager))
+app.include_router(create_proxy_router(storage, manager))
 
 
 @dataclass
@@ -109,56 +136,10 @@ class GraphReauthSession:
 
 graph_reauth_sessions: dict[str, GraphReauthSession] = {}
 manual_oauth_sessions: dict[str, dict] = {}
-_login_attempts_lock = threading.Lock()
-_login_failed_attempts: dict[str, list[float]] = {}
-LOGIN_RATE_LIMIT_WINDOW_SECONDS = 600
-LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else "unknown"
-
-
-def _check_login_rate_limit(ip: str) -> None:
-    now = time.time()
-    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
-    with _login_attempts_lock:
-        attempts = [ts for ts in _login_failed_attempts.get(ip, []) if ts > cutoff]
-        if attempts:
-            _login_failed_attempts[ip] = attempts
-        else:
-            _login_failed_attempts.pop(ip, None)
-        if len(attempts) >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
-            wait_seconds = max(1, int(LOGIN_RATE_LIMIT_WINDOW_SECONDS - (now - attempts[0])))
-            raise HTTPException(
-                status_code=429,
-                detail=f"登录失败次数过多，请 {wait_seconds} 秒后再试",
-            )
-
-
-def _record_login_failure(ip: str) -> None:
-    now = time.time()
-    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
-    with _login_attempts_lock:
-        attempts = [ts for ts in _login_failed_attempts.get(ip, []) if ts > cutoff]
-        attempts.append(now)
-        _login_failed_attempts[ip] = attempts
-        if len(_login_failed_attempts) > 2000:
-            stale_ips = [
-                key
-                for key, vals in _login_failed_attempts.items()
-                if not any(ts > cutoff for ts in vals)
-            ]
-            for key in stale_ips:
-                _login_failed_attempts.pop(key, None)
-
-
-def _clear_login_failures(ip: str) -> None:
-    with _login_attempts_lock:
-        _login_failed_attempts.pop(ip, None)
+    return get_client_ip(request)
 
 
 def _prune_oauth_sessions() -> None:
@@ -260,6 +241,7 @@ class AccountUpdateRequest(BaseModel):
     flag_color: str = ""
     tags: list[str] = Field(default_factory=list)
     note: str = ""
+    proxy_id: Optional[int] = None
 
 
 class GraphReauthStartRequest(BaseModel):
@@ -304,10 +286,15 @@ class MailSendRequest(BaseModel):
 
 class TokenRefreshRunRequest(BaseModel):
     only_expiring: bool = False
+    async_mode: bool = False
 
 
 class TranslateRequest(BaseModel):
     text: str
+
+
+class TranslateHtmlRequest(BaseModel):
+    html: str
 
 
 class TranslateTestRequest(BaseModel):
@@ -411,10 +398,12 @@ class SettingsRequest(BaseModel):
     backup_interval_minutes: int = 1440
     backup_directory: str = "backups"
     backup_keep_count: int = 10
+    backup_include_plaintext: bool = False
     oauth_client_id: str = ""
     oauth_redirect_uri: str = "http://localhost:8765/callback"
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
+    clear_telegram_bot_token: bool = False
     telegram_chat_id: str = ""
     telegram_mail_mode: str = "hourly"
     telegram_mail_group: str = "__all__"
@@ -433,8 +422,10 @@ class SettingsRequest(BaseModel):
     telegram_translate_subject: bool = True
     translate_provider: str = "free"
     translate_api_key: str = ""
+    clear_translate_api_key: bool = False
     translate_model: str = ""
     translate_fallback_to_free: bool = True
+    group_proxy_ids: dict[str, int] = Field(default_factory=dict)
 
 
 def ok(message: str, data: Optional[dict] = None) -> dict:
@@ -584,7 +575,7 @@ def _api_audit(request: Request, user: dict, action: str, subject: str, detail: 
         {
             "token_id": user.get("token_id"),
             "token_name": user.get("token_name"),
-            "ip": request.client.host if request.client else "",
+            "ip": get_client_ip(request),
             **(detail or {}),
         },
     )
@@ -604,7 +595,7 @@ def require_api_scope(scope: str):
         scopes = set(item.get("scopes", []))
         if scope not in scopes:
             raise HTTPException(status_code=403, detail=f"缺少权限: {scope}")
-        storage.touch_api_token(str(item["id"]), request.client.host if request.client else "")
+        storage.touch_api_token(str(item["id"]), get_client_ip(request))
         return {
             "token_id": item["id"],
             "token_name": item["name"],
@@ -866,7 +857,7 @@ def _apply_graph_reauth_success(session: GraphReauthSession, token_payload: dict
         account.token_expires_at = format_shanghai_time(now_dt + dt.timedelta(days=TOKEN_ROTATION_ESTIMATED_DAYS))
         account.last_error = ""
         account.status = "待登录"
-        manager._save_accounts_state()
+        manager._save_account(account)
         manager.enqueue_login(account)
         manager.log_event(
             "info",
@@ -978,15 +969,16 @@ def restart_system(current_user: dict = Depends(get_current_user)) -> dict:
 
 
 @app.post("/api/auth/login")
-def login(payload: LoginRequest, request: Request) -> dict:
+def login(payload: LoginRequest, request: Request, response: Response) -> dict:
     client_ip = _client_ip(request)
-    _check_login_rate_limit(client_ip)
+    login_rate_limiter.check(client_ip, payload.email)
     if payload.email != config.admin_email or not config.verify_admin_password(payload.password):
-        _record_login_failure(client_ip)
+        login_rate_limiter.record_failure(client_ip, payload.email)
         manager.log_event("warn", "auth", "login_denied", payload.email, "后台登录失败", {"ip": client_ip})
         raise HTTPException(status_code=401, detail="邮箱或密码错误")
-    _clear_login_failures(client_ip)
+    login_rate_limiter.clear(client_ip, payload.email)
     token = create_access_token(payload.email)
+    set_session_cookie(response, token, request)
     manager.log_event("info", "auth", "login_success", payload.email, "后台登录成功", {"ip": client_ip})
     return ok(
         "登录成功",
@@ -995,6 +987,18 @@ def login(payload: LoginRequest, request: Request) -> dict:
             "user": {"email": config.admin_email, "role": "admin"},
         },
     )
+
+
+@app.post("/api/auth/logout")
+def logout(
+    request: Request,
+    response: Response,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    rotate_session_epoch()
+    clear_session_cookie(response, request)
+    manager.log_event("info", "auth", "logout", current_user["email"], "退出登录并吊销所有历史会话")
+    return ok("已退出登录，所有旧会话已失效")
 
 
 @app.get("/api/auth/me")
@@ -1064,6 +1068,8 @@ def delete_api_token(
 @app.put("/api/auth/admin-credentials")
 def update_admin_login(
     payload: AdminCredentialsRequest,
+    request: Request,
+    response: Response,
     current_user: dict = Depends(get_current_user),
 ) -> dict:
     admin_email = _validate_admin_email(payload.email)
@@ -1075,6 +1081,7 @@ def update_admin_login(
     previous_email = config.admin_email
     update_admin_credentials(admin_email, payload.new_password)
     token = create_access_token(admin_email)
+    set_session_cookie(response, token, request)
     manager.log_event(
         "info",
         "auth",
@@ -1094,9 +1101,41 @@ def update_admin_login(
 
 @app.get("/api/dashboard/state")
 def dashboard_state(
+    include_mails: bool = Query(default=True),
     current_user: dict = Depends(get_current_user),
 ) -> dict:
-    return ok("ok", manager.dashboard_state())
+    return ok("ok", manager.dashboard_state(include_mails=include_mails))
+
+
+@app.get("/api/mails")
+def list_mails_web(
+    account: str = Query(default=""),
+    group: str = Query(default=""),
+    tag: str = Query(default=""),
+    folder: str = Query(default=""),
+    keyword: str = Query(default=""),
+    only_unread: Optional[bool] = Query(default=None),
+    only_starred: Optional[bool] = Query(default=None),
+    has_code: Optional[bool] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    return ok(
+        "ok",
+        manager.list_mails_paginated(
+            account_email=account,
+            group_name=group,
+            tag_name=tag,
+            folder=folder,
+            keyword=keyword,
+            only_unread=only_unread,
+            only_starred=only_starred,
+            has_code=has_code,
+            page=page,
+            page_size=page_size,
+        ),
+    )
 
 
 @app.get("/api/events")
@@ -1139,7 +1178,7 @@ async def import_accounts(
     group_name: str = Query(default=""),
     current_user: dict = Depends(get_current_user),
 ) -> dict:
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file, MAX_IMPORT_UPLOAD_BYTES, "账号导入文件")
     try:
         result = manager.import_accounts(file_bytes, group_name=group_name)
     except re.error as exc:
@@ -1604,7 +1643,7 @@ def complete_manual_oauth(
                 token_expires_at=format_shanghai_time(now_dt + dt.timedelta(days=TOKEN_ROTATION_ESTIMATED_DAYS)),
             )
             manager.accounts.append(target)
-        manager._save_accounts_state()
+        manager._save_account(target)
         manager.rebuild_mail_pool()
         manager.enqueue_login(target)
         manager.log_event(
@@ -1652,9 +1691,20 @@ def run_token_refresh(
     current_user: dict = Depends(get_current_user),
 ) -> dict:
     only_expiring = bool(payload.only_expiring) if payload else False
+    async_mode = bool(payload.async_mode) if payload else False
+    trigger = "manual_expiry" if only_expiring else "manual"
+    if async_mode:
+        try:
+            status_payload = manager.start_token_refresh_async(
+                trigger_source=trigger,
+                only_expiring=only_expiring,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return ok("Token 刷新任务已在后台启动", {"started": True, "status": status_payload})
     try:
         result = manager.refresh_all_tokens(
-            trigger_source="manual_expiry" if only_expiring else "manual",
+            trigger_source=trigger,
             only_expiring=only_expiring,
         )
     except ValueError as exc:
@@ -1664,6 +1714,13 @@ def run_token_refresh(
     failed = result.get("failed_count", 0)
     prefix = "到期窗口 Token 刷新完成" if only_expiring else "Token 全量刷新完成"
     return ok(f"{prefix}：已轮换 {rotated}，未轮换成功 {unrotated}，失败 {failed}", result)
+
+
+@app.get("/api/token-refresh/status")
+def get_token_refresh_status(
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    return ok("ok", manager.get_token_refresh_status())
 
 
 @app.get("/api/token-refresh/history")
@@ -1707,12 +1764,12 @@ async def restore_backup(
     file: UploadFile = File(...),
     current_user: dict = Depends(get_current_user),
 ) -> dict:
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file, MAX_BACKUP_UPLOAD_BYTES, "备份恢复文件")
     try:
         result = manager.restore_backup(file_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return ok("备份已恢复，账号正在重新登录", result)
+    return ok("备份已恢复，非锁定分组账号正在重新登录", result)
 
 
 @app.get("/api/notifications/template-meta")
@@ -1746,7 +1803,11 @@ def test_translate_service(
     with manager.lock:
         settings = manager.settings
         provider = payload.provider if payload.provider is not None else settings.translate_provider
-        api_key = payload.api_key if payload.api_key is not None else settings.translate_api_key
+        incoming_key = (payload.api_key or "").strip() if payload.api_key is not None else ""
+        if incoming_key and incoming_key != mask_secret(settings.translate_api_key):
+            api_key = incoming_key
+        else:
+            api_key = settings.translate_api_key
         model = payload.model if payload.model is not None else settings.translate_model
     sample_text = (payload.text or "").strip() or "Hello, this is an EasyMail translation connectivity test."
     try:
@@ -1813,6 +1874,41 @@ def translate_text(
         )
         raise HTTPException(status_code=400, detail=f"翻译失败: {exc}") from exc
     return ok("翻译完成", {"translated_text": translated, "provider": used_provider})
+
+
+@app.post("/api/translate-html")
+def translate_html(
+    payload: TranslateHtmlRequest,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    raw_html = (payload.html or "").strip()
+    if not raw_html:
+        raise HTTPException(status_code=400, detail="HTML 正文为空，无法翻译")
+    with manager.lock:
+        settings = manager.settings
+        provider = settings.translate_provider
+        api_key = settings.translate_api_key
+        model = settings.translate_model
+        fallback_to_free = settings.translate_fallback_to_free
+    try:
+        translated_html, used_provider = translate_html_to_chinese(
+            raw_html,
+            provider=provider,
+            api_key=api_key,
+            model=model,
+            fallback_to_free=fallback_to_free,
+        )
+    except Exception as exc:
+        manager.log_event(
+            "error",
+            "translate",
+            "translate_html_failed",
+            provider or "free",
+            "HTML 邮件翻译失败",
+            {"error": str(exc), "html_length": len(raw_html)},
+        )
+        raise HTTPException(status_code=400, detail=f"HTML 翻译失败: {exc}") from exc
+    return ok("HTML 翻译完成", {"translated_html": translated_html, "provider": used_provider})
 
 
 @app.get("/api/logs")
@@ -1993,8 +2089,21 @@ def api_v1_overview(
     request: Request,
     api_user: dict = Depends(require_api_scope("read:accounts")),
 ) -> dict:
-    state = manager.dashboard_state()
-    return api_ok("ok", {"overview": state["overview"], "queue": state["overview"].get("queue", {}), "settings": state["settings"]}, _request_id(request))
+    with manager.lock:
+        overview_data = manager.overview()
+        public_settings = settings_public_summary(
+            manager.settings,
+            mcp_oauth_enabled=oauth_manager.is_enabled(),
+        )
+    return api_ok(
+        "ok",
+        {
+            "overview": overview_data,
+            "queue": overview_data.get("queue", {}),
+            "settings": public_settings,
+        },
+        _request_id(request),
+    )
 
 
 @app.get("/api/v1/accounts")
@@ -2097,8 +2206,22 @@ def api_v1_mails(
     return api_ok("ok", _paginate(items, page, page_size), _request_id(request))
 
 
-@app.get("/api/v1/mails/{local_key}")
-def api_v1_mail_detail(
+@app.get("/api/v1/mails/{local_key:path}/codes")
+def api_v1_mail_codes(
+    request: Request,
+    local_key: str,
+    api_user: dict = Depends(require_api_scope("read:mails")),
+) -> dict:
+    with manager.lock:
+        item = manager.mail_items.get(local_key)
+        if not item:
+            raise HTTPException(status_code=404, detail="邮件不存在")
+        codes = item.verification_codes
+    return api_ok("ok", {"items": codes}, _request_id(request))
+
+
+@app.get("/api/v1/mails/{local_key:path}")
+async def api_v1_mail_detail(
     request: Request,
     local_key: str,
     include_body: bool = Query(default=True),
@@ -2122,7 +2245,7 @@ def api_v1_mail_detail(
                     break
             if time.time() >= deadline:
                 break
-            time.sleep(0.5)
+            await asyncio.sleep(0.3)
     with manager.lock:
         item = manager.mail_items.get(local_key)
         if not item:
@@ -2132,22 +2255,8 @@ def api_v1_mail_detail(
     return api_ok("ok", {"mail": data, "body_task": body_status.get("body_task") if body_status else None}, _request_id(request))
 
 
-@app.get("/api/v1/mails/{local_key}/codes")
-def api_v1_mail_codes(
-    request: Request,
-    local_key: str,
-    api_user: dict = Depends(require_api_scope("read:mails")),
-) -> dict:
-    with manager.lock:
-        item = manager.mail_items.get(local_key)
-        if not item:
-            raise HTTPException(status_code=404, detail="邮件不存在")
-        codes = item.verification_codes
-    return api_ok("ok", {"items": codes}, _request_id(request))
-
-
 @app.get("/api/v1/codes")
-def api_v1_codes(
+async def api_v1_codes(
     request: Request,
     account: str = Query(default=""),
     keyword: str = Query(default=""),
@@ -2169,7 +2278,7 @@ def api_v1_codes(
             pending_count = len(ensure_state.get("pending_body_keys", []))
         if not ensure_body or wait_seconds <= 0 or time.time() >= deadline or pending_count == 0:
             break
-        time.sleep(0.5)
+        await asyncio.sleep(0.3)
     return api_ok(
         "ok",
         {
@@ -2475,7 +2584,7 @@ async def api_v1_import_accounts_file(
     group_name: str = Query(default=""),
     api_user: dict = Depends(require_api_scope("write:accounts")),
 ) -> dict:
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file, MAX_IMPORT_UPLOAD_BYTES, "账号导入文件")
     try:
         result = manager.import_accounts(file_bytes, group_name=group_name)
     except (ValueError, re.error) as exc:
@@ -2594,7 +2703,10 @@ if WEB_DIST_DIR.exists():
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def serve_spa(full_path: str):
-        if full_path.startswith("api/") or full_path == "api":
+        if (
+            full_path.startswith(("api/", "oauth/", ".well-known/"))
+            or full_path in {"api", "oauth", "mcp"}
+        ):
             raise HTTPException(status_code=404, detail="Not Found")
         try:
             candidate = (web_root / full_path).resolve()

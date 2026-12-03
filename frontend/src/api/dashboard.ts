@@ -1,5 +1,16 @@
 import { apiClient, type ApiResponse } from './client'
-import type { AppSettings, BodyTask, DashboardState, MailItem, TranslateProviderOption } from '@/types'
+import type {
+  AppSettings,
+  BodyTask,
+  DashboardState,
+  MailItem,
+  McpOAuthAuthorization,
+  McpOAuthClient,
+  McpOAuthInspectResult,
+  McpOAuthSettings,
+  ProxyItem,
+  TranslateProviderOption,
+} from '@/types'
 
 export async function getDashboardState(accountEmail?: string) {
   const { data } = await apiClient.get<ApiResponse<DashboardState>>('/dashboard/state', {
@@ -141,6 +152,7 @@ export async function getAccountDetail(email: string) {
         flag_color: string
         tags: string[]
         note: string
+        proxy_id?: number | null
       }
     }>
   >('/accounts/detail', {
@@ -161,6 +173,7 @@ export async function updateAccount(payload: {
   flag_color: string
   tags: string[]
   note: string
+  proxy_id?: number | null
 }) {
   const { data } = await apiClient.put<ApiResponse<{ account: unknown }>>('/accounts', payload)
   return data
@@ -371,6 +384,16 @@ export async function translateText(text: string) {
   return data
 }
 
+export async function translateHtml(html: string) {
+  const { data } = await apiClient.post<
+    ApiResponse<{
+      translated_html: string
+      provider?: string
+    }>
+  >('/translate-html', { html }, { timeout: 60000 })
+  return data
+}
+
 export async function getTranslateProviders() {
   const { data } = await apiClient.get<
     ApiResponse<{
@@ -510,6 +533,86 @@ export async function enableApiToken(tokenId: string) {
 
 export async function deleteApiToken(tokenId: string) {
   const { data } = await apiClient.delete<ApiResponse<Record<string, never>>>(`/api-tokens/${tokenId}`)
+  return data
+}
+
+export async function getProxies() {
+  const { data } = await apiClient.get<ApiResponse<{ items: ProxyItem[] }>>('/proxies')
+  return data
+}
+
+export async function createProxy(payload: {
+  name: string
+  protocol: string
+  host: string
+  port: number
+  username?: string
+  password?: string
+}) {
+  const { data } = await apiClient.post<ApiResponse<{ item: ProxyItem }>>('/proxies', payload)
+  return data
+}
+
+export async function updateProxy(
+  proxyId: number,
+  payload: {
+    name: string
+    protocol: string
+    host: string
+    port: number
+    username?: string
+    password?: string
+    clear_password?: boolean
+  },
+) {
+  const { data } = await apiClient.put<ApiResponse<{ item: ProxyItem }>>(`/proxies/${proxyId}`, payload)
+  return data
+}
+
+export async function deleteProxy(proxyId: number) {
+  const { data } = await apiClient.delete<ApiResponse<Record<string, never>>>(`/proxies/${proxyId}`)
+  return data
+}
+
+export async function testProxy(proxyId: number, target = 'imap-mail.outlook.com:993') {
+  const { data } = await apiClient.post<ApiResponse<{ ok: boolean; ms: number; target: string }>>(
+    `/proxies/${proxyId}/test`,
+    { target },
+  )
+  return data
+}
+
+export async function getMcpOAuthSettings() {
+  const { data } = await apiClient.get<ApiResponse<McpOAuthSettings>>('/mcp-oauth/settings')
+  return data
+}
+
+export async function saveMcpOAuthSettings(payload: {
+  enabled: boolean
+  public_url: string
+  fetch_proxy_id: number | null
+  scope_challenge: 'http' | 'tool'
+  clients: McpOAuthClient[]
+}) {
+  const { data } = await apiClient.put<ApiResponse<McpOAuthSettings>>('/mcp-oauth/settings', payload)
+  return data
+}
+
+export async function inspectMcpOAuthClient(clientId: string, proxyId: number | null = null) {
+  const { data } = await apiClient.post<ApiResponse<McpOAuthInspectResult>>('/mcp-oauth/inspect-client', {
+    client_id: clientId,
+    proxy_id: proxyId,
+  })
+  return data
+}
+
+export async function getMcpOAuthAuthorizations() {
+  const { data } = await apiClient.get<ApiResponse<{ items: McpOAuthAuthorization[] }>>('/mcp-oauth/authorizations')
+  return data
+}
+
+export async function revokeMcpOAuthAuthorization(authzId: number) {
+  const { data } = await apiClient.delete<ApiResponse<Record<string, never>>>(`/mcp-oauth/authorizations/${authzId}`)
   return data
 }
 

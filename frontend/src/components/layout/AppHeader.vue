@@ -240,9 +240,9 @@ function handleMetricClick(metric: HeaderMetric) {
   activePopover.value = activePopover.value === metric.key ? null : metric.key
 }
 
-function handleLogout() {
+async function handleLogout() {
   dropdownOpen.value = false
-  authStore.logout()
+  await authStore.logout()
   router.push('/login')
 }
 

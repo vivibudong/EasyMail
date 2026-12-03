@@ -60,6 +60,7 @@ export interface MailAccountSummary {
   last_token_rotated_at?: string
   token_expires_at?: string
   can_send_graph?: boolean
+  proxy_id?: number | null
 }
 
 export interface MailAttachment {
@@ -141,10 +142,14 @@ export interface AppSettings {
   backup_interval_minutes: number
   backup_directory: string
   backup_keep_count: number
+  backup_include_plaintext?: boolean
   oauth_client_id: string
   oauth_redirect_uri: string
   telegram_enabled: boolean
   telegram_bot_token: string
+  telegram_has_bot_token?: boolean
+  telegram_bot_token_masked?: string
+  clear_telegram_bot_token?: boolean
   telegram_chat_id: string
   telegram_mail_mode: 'off' | 'instant' | 'hourly'
   telegram_mail_group: string
@@ -161,8 +166,76 @@ export interface AppSettings {
   telegram_translate_subject: boolean
   translate_provider: string
   translate_api_key: string
+  translate_has_api_key?: boolean
+  translate_api_key_masked?: string
+  clear_translate_api_key?: boolean
   translate_model: string
   translate_fallback_to_free: boolean
+  group_proxy_ids?: Record<string, number>
+}
+
+export interface ProxyItem {
+  id: number
+  name: string
+  protocol: 'http' | 'https' | 'socks5' | 'socks4'
+  host: string
+  port: number
+  username: string
+  has_password: boolean
+  account_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface McpOAuthClient {
+  type: 'static' | 'cimd'
+  client_id: string
+  name: string
+  redirect_uris: string[]
+  client_secret?: string
+  has_client_secret?: boolean
+  client_secret_masked?: string
+  clear_client_secret?: boolean
+}
+
+export interface McpOAuthSettings {
+  enabled: boolean
+  public_url: string
+  issuer: string
+  resource: string
+  resource_metadata: string
+  fetch_proxy_id: number | null
+  scope_challenge: 'http' | 'tool'
+  clients: McpOAuthClient[]
+  scopes: Array<{ name: string; label: string; description: string }>
+  access_token_ttl_sec: number
+  refresh_token_ttl_sec: number
+}
+
+export interface McpOAuthAuthorization {
+  id: number
+  grant_id: string
+  client_id: string
+  client_name: string
+  resource: string
+  scopes: string[]
+  scope_mode: 'all' | 'groups' | 'accounts'
+  allowed_groups: string[]
+  allowed_accounts: string[]
+  include_locked: boolean
+  created_at: string
+  last_used_at: string
+  revoked_at: string
+  revoke_reason: string
+}
+
+export interface McpOAuthInspectResult {
+  client_id: string
+  client_name: string | null
+  redirect_uris: string[]
+  auth_method: string | null
+  jwks_uri: string | null
+  problems: string[]
 }
 
 export interface TranslateProviderOption {

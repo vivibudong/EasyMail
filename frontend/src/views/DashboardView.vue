@@ -479,12 +479,20 @@
                     {{ selectedMailDetail.is_starred ? '★' : '☆' }}
                   </button>
                   <button
-                    v-if="selectedMailDetail?.body_text"
+                    v-if="selectedMailDetail?.body_text || selectedMailDetail?.body_html"
                     class="btn btn-secondary btn-sm px-2 py-1"
                     :disabled="translatingBody"
                     @click="handleTranslateBody"
                   >
-                    {{ showingTranslatedBody && !showingRawBody ? '查看原文' : translatingBody ? '翻译中...' : '翻译正文' }}
+                    {{
+                      (showingRawBody ? showingTranslatedHtml : showingTranslatedBody)
+                        ? '查看原文'
+                        : translatingBody
+                          ? '翻译中...'
+                          : showingRawBody
+                            ? '翻译 HTML'
+                            : '翻译正文'
+                    }}
                   </button>
                   <button
                     v-if="selectedMailKey"
@@ -994,6 +1002,15 @@
                 </select>
               </label>
               <label class="space-y-2 md:col-span-2">
+                <span class="text-xs text-gray-500 dark:text-dark-400">独立代理（可选，留空跟随分组代理或直连）</span>
+                <select v-model="editAccountForm.proxy_id" class="input">
+                  <option :value="null">默认（跟随分组设置或直连）</option>
+                  <option v-for="proxy in availableProxies" :key="proxy.id" :value="proxy.id">
+                    {{ proxy.name }} ({{ proxy.protocol }}://{{ proxy.host }}:{{ proxy.port }})
+                  </option>
+                </select>
+              </label>
+              <label class="space-y-2 md:col-span-2">
                 <span class="text-xs text-gray-500 dark:text-dark-400">备注</span>
                 <textarea v-model="editAccountForm.note" class="input min-h-24" placeholder="手动记录这个邮箱的备注信息"></textarea>
               </label>
@@ -1429,6 +1446,7 @@ import {
   getBodyStatus,
   getDashboardState,
   getGraphReauthStatus,
+  getProxies,
   getTokenRefreshHistory,
   importAccounts,
   loadRawMailBody,
@@ -1444,6 +1462,7 @@ import {
   setAccountTags,
   startManualOauth,
   startGraphReauth,
+  translateHtml,
   translateText,
   toggleMailStar,
   updateAccount,
@@ -1454,6 +1473,7 @@ import {
 import Icon from '@/components/common/Icon.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import { apiBase } from '@/config'
+import { useAuthStore } from '@/stores/auth'
 import { useDashboardStore } from '@/stores/dashboard'
 import { useToastStore } from '@/stores/toast'
 import type {
@@ -1463,6 +1483,7 @@ import type {
   GroupDefinition,
   HeaderMetric,
   MailAccountSummary,
+  ProxyItem,
   MailAttachment,
   MailItem,
   TagDefinition,
@@ -1524,10 +1545,14 @@ const composeDialog = ref({
 })
 const translatedMailBody = ref('')
 const showingTranslatedBody = ref(false)
+const translatedMailHtml = ref('')
+const showingTranslatedHtml = ref(false)
 const translatingBody = ref(false)
 const showingRawBody = ref(false)
 const loadingRawBody = ref(false)
 const allowRemoteImages = ref(false)
+const availableProxies = ref<ProxyItem[]>([])
+const authStore = useAuthStore()
 const taxonomyPaneWidth = ref(142)
 const checkedAccounts = ref<string[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -1635,6 +1660,7 @@ const editAccountForm = ref({
   flag_color: '',
   tags: [] as string[],
   note: '',
+  proxy_id: null as number | null,
 })
 const accountMetaPopover = ref<{
   visible: boolean
@@ -2036,17 +2062,24 @@ const hasBlockedRemoteImages = computed(() => {
 })
 
 const displayedRawHtml = computed(() => {
-  const body = selectedMailDetail.value?.body_html || '<p>原始正文为空</p>'
+  const sourceHtml =
+    showingTranslatedHtml.value && translatedMailHtml.value
+      ? translatedMailHtml.value
+      : selectedMailDetail.value?.body_html || '<p>原始正文为空</p>'
   const hydrated = allowRemoteImages.value
-    ? body.replace(
+    ? sourceHtml.replace(
         /<span class="mail-image-placeholder" (?:data-easymail-img-src|data-src)="([^"]*)">远程图片已拦截<\/span>/g,
         '<img src="$1" alt="remote image" referrerpolicy="no-referrer" />',
       )
-    : body
+    : sourceHtml
+  const cspPolicy = allowRemoteImages.value
+    ? "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline';"
+    : "default-src 'none'; img-src data:; style-src 'unsafe-inline';"
   return `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="${cspPolicy}" />
   <base target="_blank" />
   <style>
     html, body { margin: 0; padding: 0; background: transparent; color: #334155; font: 13px/1.65 sans-serif; overflow-wrap: anywhere; }
@@ -2169,16 +2202,14 @@ function stopEventStream() {
 
 async function startEventStream() {
   stopEventStream()
-  if (document.hidden) return
-  const token = localStorage.getItem('easymail-token')
-  if (!token) return
+  if (document.hidden || !authStore.isAuthenticated) return
   const controller = new AbortController()
   sseAbortController = controller
   try {
     const response = await fetch(`${apiBase}/events`, {
       method: 'GET',
+      credentials: 'include',
       headers: {
-        Authorization: `Bearer ${token}`,
         Accept: 'text/event-stream',
       },
       signal: controller.signal,
@@ -3189,6 +3220,8 @@ async function handleOpenMail(mail: MailItem) {
   openingMail.value = true
   translatedMailBody.value = ''
   showingTranslatedBody.value = false
+  translatedMailHtml.value = ''
+  showingTranslatedHtml.value = false
   translatingBody.value = false
   showingRawBody.value = false
   allowRemoteImages.value = false
@@ -3285,6 +3318,8 @@ async function refreshMailBody() {
   if (!selectedMailDetail.value) return
   translatedMailBody.value = ''
   showingTranslatedBody.value = false
+  translatedMailHtml.value = ''
+  showingTranslatedHtml.value = false
   showingRawBody.value = false
   allowRemoteImages.value = false
   await handleOpenMail(selectedMailDetail.value)
@@ -3317,17 +3352,38 @@ async function handleRawBody() {
 }
 
 async function handleTranslateBody() {
-  if (!selectedMailDetail.value?.body_text) return
-  if (translatedMailBody.value) {
-    if (showingRawBody.value) {
-      showingRawBody.value = false
-      showingTranslatedBody.value = true
+  if (!selectedMailDetail.value) return
+  const targetKey = selectedMailDetail.value.local_key
+
+  // HTML layout-preserving translation when viewing raw HTML
+  if (showingRawBody.value && selectedMailDetail.value.body_html) {
+    if (translatedMailHtml.value) {
+      showingTranslatedHtml.value = !showingTranslatedHtml.value
       return
     }
+    translatingBody.value = true
+    try {
+      const response = await translateHtml(selectedMailDetail.value.body_html)
+      if (selectedMailKey.value !== targetKey) return
+      translatedMailHtml.value = response.data.translated_html
+      showingTranslatedHtml.value = true
+    } catch (error: any) {
+      if (selectedMailKey.value === targetKey) {
+        showError(error?.response?.data?.detail || 'HTML 正文翻译失败')
+      }
+    } finally {
+      if (selectedMailKey.value === targetKey) {
+        translatingBody.value = false
+      }
+    }
+    return
+  }
+
+  if (!selectedMailDetail.value.body_text) return
+  if (translatedMailBody.value) {
     showingTranslatedBody.value = !showingTranslatedBody.value
     return
   }
-  const targetKey = selectedMailDetail.value.local_key
   const sourceText = selectedMailDetail.value.body_text
   translatingBody.value = true
   try {
@@ -3423,10 +3479,15 @@ async function openEditAccountFromMenu() {
   const email = contextMenu.value.email
   closeContextMenu()
   try {
-    const response = await getAccountDetail(email)
+    const [response, proxiesRes] = await Promise.all([
+      getAccountDetail(email),
+      getProxies().catch(() => ({ data: { items: [] } })),
+    ])
+    availableProxies.value = proxiesRes.data.items || []
     editAccountForm.value = {
       original_email: email,
       ...response.data.account,
+      proxy_id: response.data.account.proxy_id ?? null,
     }
     editAccountOpen.value = true
   } catch (error: any) {

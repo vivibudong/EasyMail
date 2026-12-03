@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
+from .crypto import mask_secret
+
 IMAP_HOST = "imap-mail.outlook.com"
 IMAP_PORT = 993
 DEFAULT_IMPORT_DELIMITERS = ["---", "||", "|", ",", ";", r"\t"]
@@ -57,6 +59,7 @@ class MailAccount:
     group_name: str = "未分组"
     tags: list[str] = field(default_factory=list)
     note: str = ""
+    proxy_id: Optional[int] = None
 
 
 @dataclass
@@ -101,6 +104,7 @@ class AppSettings:
     backup_interval_minutes: int = 1440
     backup_directory: str = "backups"
     backup_keep_count: int = 10
+    backup_include_plaintext: bool = False
     oauth_client_id: str = ""
     oauth_redirect_uri: str = "http://localhost:8765/callback"
     telegram_enabled: bool = False
@@ -125,6 +129,7 @@ class AppSettings:
     translate_api_key: str = ""
     translate_model: str = ""
     translate_fallback_to_free: bool = True
+    group_proxy_ids: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -198,10 +203,24 @@ def mail_item_from_dict(data: dict) -> Optional[MailItem]:
         return None
 
 
+def _normalize_optional_proxy_id(value: object) -> Optional[int]:
+    if value is None or value == "" or value is False:
+        return None
+    try:
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    except Exception:
+        return None
+
+
 def account_to_dict(a: MailAccount) -> dict:
     persisted_status = a.status
     if persisted_status in {"登录中", "收信中"}:
-        persisted_status = "登录成功" if (a.cached_access_token or a.cached_graph_access_token or a.auth_method not in {"", "-"}) else "已缓存"
+        persisted_status = (
+            "登录成功"
+            if (a.cached_access_token or a.cached_graph_access_token or a.auth_method not in {"", "-"})
+            else "已缓存"
+        )
     return {
         "email": a.email,
         "password": a.password,
@@ -227,6 +246,7 @@ def account_to_dict(a: MailAccount) -> dict:
         "group_name": a.group_name,
         "tags": a.tags,
         "note": a.note,
+        "proxy_id": _normalize_optional_proxy_id(a.proxy_id),
     }
 
 
@@ -243,7 +263,9 @@ def account_from_dict(data: dict) -> Optional[MailAccount]:
     cached_graph = str(data.get("cached_graph_access_token", "") or "")
     auth_method = str(data.get("auth_method", "-") or "-")
     if raw_status in {"登录中", "收信中"}:
-        restored_status = "登录成功" if (cached_access or cached_graph or auth_method not in {"", "-"}) else "待登录"
+        restored_status = (
+            "登录成功" if (cached_access or cached_graph or auth_method not in {"", "-"}) else "待登录"
+        )
     elif raw_status in {"登录成功", "登录失败", "收信失败", "已缓存", "待登录", "未登录"}:
         restored_status = raw_status
     elif cached_access or cached_graph:
@@ -279,7 +301,20 @@ def account_from_dict(data: dict) -> Optional[MailAccount]:
         group_name=str(data.get("group_name", "未分组") or "未分组"),
         tags=[str(item) for item in data.get("tags", []) if str(item).strip()],
         note=str(data.get("note", "") or ""),
+        proxy_id=_normalize_optional_proxy_id(data.get("proxy_id")),
     )
+
+
+def normalize_group_proxy_ids(values: object) -> dict[str, int]:
+    if not isinstance(values, dict):
+        return {}
+    cleaned: dict[str, int] = {}
+    for raw_key, raw_val in values.items():
+        name = str(raw_key or "").strip()
+        pid = _normalize_optional_proxy_id(raw_val)
+        if name and pid:
+            cleaned[name] = pid
+    return cleaned
 
 
 def settings_to_dict(settings: AppSettings) -> dict:
@@ -313,6 +348,7 @@ def settings_to_dict(settings: AppSettings) -> dict:
         "backup_interval_minutes": settings.backup_interval_minutes,
         "backup_directory": settings.backup_directory,
         "backup_keep_count": settings.backup_keep_count,
+        "backup_include_plaintext": bool(settings.backup_include_plaintext),
         "oauth_client_id": settings.oauth_client_id,
         "oauth_redirect_uri": settings.oauth_redirect_uri,
         "telegram_enabled": settings.telegram_enabled,
@@ -335,6 +371,39 @@ def settings_to_dict(settings: AppSettings) -> dict:
         "translate_api_key": settings.translate_api_key,
         "translate_model": settings.translate_model,
         "translate_fallback_to_free": settings.translate_fallback_to_free,
+        "group_proxy_ids": normalize_group_proxy_ids(settings.group_proxy_ids),
+    }
+
+
+def settings_to_admin_dict(settings: AppSettings) -> dict:
+    """Admin-safe serialization: masks third-party secrets so raw keys never echo back to browser state."""
+    data = settings_to_dict(settings)
+    raw_tg_token = settings.telegram_bot_token.strip()
+    raw_tr_key = settings.translate_api_key.strip()
+    data["telegram_bot_token"] = ""
+    data["telegram_has_bot_token"] = bool(raw_tg_token)
+    data["telegram_bot_token_masked"] = mask_secret(raw_tg_token)
+    data["translate_api_key"] = ""
+    data["translate_has_api_key"] = bool(raw_tr_key)
+    data["translate_api_key_masked"] = mask_secret(raw_tr_key)
+    return data
+
+
+def settings_public_summary(settings: AppSettings, *, mcp_oauth_enabled: bool = False) -> dict:
+    """Strict non-secret whitelist summary for /api/v1/overview (never exposes tokens or keys)."""
+    return {
+        "auto_receive_enabled": bool(settings.auto_receive_enabled),
+        "auto_receive_interval_minutes": int(settings.auto_receive_interval_minutes),
+        "token_refresh_enabled": bool(settings.token_refresh_enabled),
+        "token_refresh_mode": settings.token_refresh_mode if settings.token_refresh_mode in {"expiry", "interval"} else "expiry",
+        "backup_enabled": bool(settings.backup_enabled),
+        "backup_encrypted": True,
+        "telegram_enabled": bool(settings.telegram_enabled),
+        "telegram_configured": bool(settings.telegram_bot_token.strip() and settings.telegram_chat_id.strip()),
+        "telegram_mail_mode": settings.telegram_mail_mode,
+        "translate_provider": settings.translate_provider,
+        "translate_has_api_key": bool(settings.translate_api_key.strip()),
+        "mcp_oauth_enabled": bool(mcp_oauth_enabled),
     }
 
 
@@ -460,7 +529,12 @@ def settings_from_dict(data: dict) -> AppSettings:
         auto_receive_enabled=bool(data.get("auto_receive_enabled", False)),
         auto_receive_interval_minutes=(
             0
-            if int(data.get("auto_receive_interval_minutes", 30) if data.get("auto_receive_interval_minutes") is not None else 30) <= 0
+            if int(
+                data.get("auto_receive_interval_minutes", 30)
+                if data.get("auto_receive_interval_minutes") is not None
+                else 30
+            )
+            <= 0
             else max(30, int(data.get("auto_receive_interval_minutes", 30) or 30))
         ),
         auto_receive_group_intervals=normalize_group_receive_intervals(data.get("auto_receive_group_intervals", {})),
@@ -479,6 +553,7 @@ def settings_from_dict(data: dict) -> AppSettings:
         backup_interval_minutes=int(data.get("backup_interval_minutes", 1440) or 1440),
         backup_directory=str(data.get("backup_directory", "backups") or "backups"),
         backup_keep_count=int(data.get("backup_keep_count", 10) or 10),
+        backup_include_plaintext=bool(data.get("backup_include_plaintext", False)),
         oauth_client_id=str(data.get("oauth_client_id", "") or ""),
         oauth_redirect_uri=str(
             data.get("oauth_redirect_uri", "http://localhost:8765/callback")
@@ -508,4 +583,5 @@ def settings_from_dict(data: dict) -> AppSettings:
         translate_api_key=str(data.get("translate_api_key", "") or "").strip(),
         translate_model=str(data.get("translate_model", "") or "").strip(),
         translate_fallback_to_free=bool(data.get("translate_fallback_to_free", True)),
+        group_proxy_ids=normalize_group_proxy_ids(data.get("group_proxy_ids", {})),
     )

@@ -10,7 +10,7 @@ RUN npm run build
 
 FROM python:3.12-slim
 
-ARG APP_VERSION=0.1.14
+ARG APP_VERSION=0.2.0
 ARG BUILD_TYPE=release
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -20,12 +20,24 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN groupadd -g 1000 easymail \
+    && useradd -u 1000 -g 1000 -m -s /bin/sh easymail
+
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/app ./app
+COPY backend/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=frontend-build /frontend/dist ./frontend_dist
+
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /app/data \
+    && chown -R easymail:easymail /app
 
 EXPOSE 8000
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

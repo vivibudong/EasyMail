@@ -17,6 +17,8 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from .code_extractor import extract_verification_codes
+from .config import config
+from .crypto import CryptoError, chmod_private, mask_secret
 from .imap_logic import (
     TOKEN_ROTATION_ESTIMATED_DAYS,
     _is_outlook_graph_candidate,
@@ -44,12 +46,15 @@ from .models import (
     TagDefinition,
     account_from_dict,
     account_to_dict,
+    normalize_group_proxy_ids,
     normalize_group_receive_intervals,
     normalize_import_delimiters,
     normalize_telegram_mail_groups,
     settings_from_dict,
+    settings_to_admin_dict,
     settings_to_dict,
 )
+from .proxy_support import ProxyConfig, use_proxy
 from .storage import SqliteStorage
 from .telegram_bot import (
     DEFAULT_TELEGRAM_INSTANT_TEMPLATE,
@@ -109,10 +114,24 @@ class MailManager:
         self.receive_total = 0
         self.receive_done = 0
         self.login_busy_email = ""
+        self.login_busy_emails: set[str] = set()
         self.receive_busy_email = ""
         self.receive_busy_emails: set[str] = set()
+        self._account_locks_guard = threading.Lock()
+        self._account_locks: dict[str, threading.Lock] = {}
 
         self.token_refresh_running = False
+        self.token_refresh_status: dict[str, object] = {
+            "running": False,
+            "trigger_source": "",
+            "only_expiring": False,
+            "total": 0,
+            "done": 0,
+            "started_at": "",
+            "finished_at": "",
+            "last_summary": None,
+            "last_error": "",
+        }
         self.backup_running = False
         self.scheduler_stop = threading.Event()
         task_state = self.storage.load_task_state("scheduler")
@@ -183,7 +202,7 @@ class MailManager:
             )
         if repaired_mail_cache:
             self.log_event(
-                "warning",
+                "warn",
                 "mail_cache",
                 "repair_folder",
                 "batch",
@@ -230,12 +249,55 @@ class MailManager:
             if startup_accounts:
                 self.start_relogin_batch(startup_accounts)
 
+    def _get_account_lock(self, email_addr: str) -> threading.Lock:
+        key = email_addr.strip().lower()
+        with self._account_locks_guard:
+            lock = self._account_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._account_locks[key] = lock
+            return lock
+
+    def resolve_account_proxy(self, account: MailAccount) -> Optional[ProxyConfig]:
+        with self.lock:
+            proxy_id = account.proxy_id
+            if not proxy_id:
+                group_name = account.group_name or "未分组"
+                proxy_id = self.settings.group_proxy_ids.get(group_name)
+        if not proxy_id:
+            return None
+        try:
+            return self.storage.get_proxy(int(proxy_id))
+        except Exception:
+            return None
+
+    def clear_proxy_references(self, proxy_id: int) -> None:
+        changed_accounts: list[MailAccount] = []
+        settings_changed = False
+        with self.lock:
+            for account in self.accounts:
+                if account.proxy_id == proxy_id:
+                    account.proxy_id = None
+                    changed_accounts.append(account)
+            for group_name, pid in list(self.settings.group_proxy_ids.items()):
+                if pid == proxy_id:
+                    self.settings.group_proxy_ids.pop(group_name, None)
+                    settings_changed = True
+            if changed_accounts:
+                self._save_accounts_batch(changed_accounts)
+            if settings_changed:
+                self.storage.save_settings(self.settings)
+
     def _start_workers(self) -> None:
         self.telegram_bot = TelegramBotWorker(self)
-        threading.Thread(target=self.login_worker, daemon=True).start()
-        threading.Thread(target=self.receive_worker, args=(self.receive_q,), daemon=True).start()
-        threading.Thread(target=self.receive_worker, args=(self.manual_receive_q,), daemon=True).start()
-        threading.Thread(target=self.body_worker, daemon=True).start()
+        for _ in range(max(1, config.login_workers)):
+            threading.Thread(target=self.login_worker, daemon=True).start()
+        for _ in range(max(1, config.receive_workers)):
+            threading.Thread(target=self.receive_worker, args=(self.receive_q,), daemon=True).start()
+        for _ in range(max(1, min(3, config.receive_workers))):
+            threading.Thread(target=self.receive_worker, args=(self.manual_receive_q,), daemon=True).start()
+        for _ in range(max(1, config.body_workers)):
+            threading.Thread(target=self.body_worker, daemon=True).start()
         threading.Thread(target=self.scheduler_worker, daemon=True).start()
         self.telegram_bot.start()
 
@@ -876,6 +938,13 @@ class MailManager:
     def _save_accounts_state(self) -> None:
         self.storage.save_accounts(self.accounts)
 
+    def _save_account(self, account: MailAccount) -> None:
+        self.storage.upsert_account(account)
+
+    def _save_accounts_batch(self, accounts: list[MailAccount]) -> None:
+        if accounts:
+            self.storage.upsert_accounts(accounts)
+
     def _repair_legacy_imported_accounts(self) -> int:
         repaired = 0
         for index, account in enumerate(self.accounts):
@@ -941,9 +1010,9 @@ class MailManager:
         self.all_mails.sort(key=lambda item: item.date_value, reverse=True)
 
     def reset_login_progress(self) -> None:
-        self.login_total = 0
+        self.login_total = len(self.login_busy_emails)
         self.login_done = 0
-        self.login_busy_email = ""
+        self.login_busy_email = "、".join(sorted(self.login_busy_emails))
 
     def reset_receive_progress(self) -> None:
         self.receive_total = len(self.receive_busy_emails)
@@ -968,8 +1037,7 @@ class MailManager:
 
     def _clear_login_queue(self) -> None:
         self._drain_queue(self.login_q)
-        busy = {self.login_busy_email} if self.login_busy_email else set()
-        self.queued_login = set(busy)
+        self.queued_login = set(self.login_busy_emails)
 
     def _next_queue_sequence(self) -> int:
         self.queue_sequence += 1
@@ -1061,6 +1129,7 @@ class MailManager:
             "last_token_rotated_at": account.last_token_rotated_at,
             "token_expires_at": account.token_expires_at,
             "can_send_graph": _is_outlook_graph_candidate(account),
+            "proxy_id": account.proxy_id,
         }
 
     def serialize_mail(self, item: MailItem, *, include_body: bool = True) -> dict:
@@ -1154,7 +1223,7 @@ class MailManager:
                 "pending_body_keys": pending,
             }
 
-    def dashboard_state(self) -> dict:
+    def dashboard_state(self, *, include_mails: bool = True) -> dict:
         with self.lock:
             return {
                 "overview": self.overview(),
@@ -1162,8 +1231,76 @@ class MailManager:
                     self.serialize_account(account, idx)
                     for idx, account in enumerate(self.accounts, start=1)
                 ],
-                "mails": [self.serialize_mail(item, include_body=False) for item in self.all_mails],
-                "settings": settings_to_dict(self.settings),
+                "mails": [self.serialize_mail(item, include_body=False) for item in self.all_mails] if include_mails else [],
+                "settings": settings_to_admin_dict(self.settings),
+            }
+
+    def list_mails_paginated(
+        self,
+        *,
+        account_email: str = "",
+        group_name: str = "",
+        tag_name: str = "",
+        folder: str = "",
+        keyword: str = "",
+        only_unread: Optional[bool] = None,
+        only_starred: Optional[bool] = None,
+        has_code: Optional[bool] = None,
+        allowed_emails: Optional[set[str]] = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> dict:
+        with self.lock:
+            account_map = {item.email: item for item in self.accounts}
+            mails = self.all_mails.copy()
+            if allowed_emails is not None:
+                mails = [item for item in mails if item.account_email in allowed_emails]
+            if account_email:
+                target_lower = account_email.strip().lower()
+                mails = [item for item in mails if item.account_email.lower() == target_lower]
+            if group_name and group_name not in {"全部", "__all__"}:
+                mails = [
+                    item for item in mails
+                    if account_map.get(item.account_email)
+                    and (account_map[item.account_email].group_name or "未分组") == group_name
+                ]
+            if tag_name:
+                mails = [
+                    item for item in mails
+                    if account_map.get(item.account_email) and tag_name in account_map[item.account_email].tags
+                ]
+            if folder:
+                mails = [
+                    item for item in mails
+                    if self._folder_display_name(item.folder) == folder or item.folder == folder
+                ]
+            if only_unread is not None:
+                mails = [item for item in mails if item.is_unread is only_unread]
+            if only_starred is not None:
+                mails = [item for item in mails if item.is_starred is only_starred]
+            if has_code is not None:
+                mails = [item for item in mails if bool(item.verification_codes) is has_code]
+            if keyword:
+                q = keyword.strip().lower()
+                mails = [
+                    item for item in mails
+                    if q in (item.subject or "").lower()
+                    or q in (item.from_text or "").lower()
+                    or q in (item.account_email or "").lower()
+                    or q in (item.body_text or "").lower()
+                    or any(q in str(c.get("code", "")).lower() for c in (item.verification_codes or []))
+                ]
+            total = len(mails)
+            safe_page = max(1, int(page))
+            safe_size = max(1, min(200, int(page_size)))
+            start = (safe_page - 1) * safe_size
+            sliced = mails[start : start + safe_size]
+            return {
+                "items": [self.serialize_mail(item, include_body=False) for item in sliced],
+                "total": total,
+                "page": safe_page,
+                "page_size": safe_size,
+                "total_pages": max(1, (total + safe_size - 1) // safe_size),
             }
 
     def start_receive_batch(
@@ -1212,9 +1349,12 @@ class MailManager:
                 return 0
             self._ensure_accounts_not_locked(targets, "删除")
             target_emails = {account.email for account in targets}
+            removed_read_keys: list[str] = []
             for email_addr in target_emails:
                 self.storage.remove_mail_cache(email_addr)
                 prefix = f"{email_addr}|"
+                removed_for_acc = [item for item in self.local_read_keys if item.startswith(prefix)]
+                removed_read_keys.extend(removed_for_acc)
                 self.local_read_keys = {
                     item for item in self.local_read_keys if not item.startswith(prefix)
                 }
@@ -1229,8 +1369,9 @@ class MailManager:
                     key for key in self.queued_body if not key.startswith(prefix)
                 }
             self.accounts = [item for item in self.accounts if item.email not in target_emails]
-            self.storage.save_read_state(self.local_read_keys)
-            self._save_accounts_state()
+            if removed_read_keys:
+                self.storage.remove_read_keys(removed_read_keys)
+            self.storage.delete_accounts_by_emails(target_emails)
             self.rebuild_mail_pool()
             return len(target_emails)
 
@@ -1240,20 +1381,20 @@ class MailManager:
             if not account:
                 raise ValueError("邮箱不存在")
             account.flag_color = color
-            self._save_accounts_state()
+            self._save_account(account)
 
     def batch_set_flag(self, emails: list[str], color: str) -> int:
-        changed = 0
+        changed_accounts: list[MailAccount] = []
         with self.lock:
             for email_addr in emails:
                 account = self.find_account(email_addr)
                 if not account:
                     continue
                 account.flag_color = color
-                changed += 1
-            if changed:
-                self._save_accounts_state()
-        return changed
+                changed_accounts.append(account)
+            if changed_accounts:
+                self._save_accounts_batch(changed_accounts)
+        return len(changed_accounts)
 
     def create_group(self, group_name: str, color: str = "#D6EAF8", priority: int = 100, locked: bool = False) -> list[dict]:
         with self.lock:
@@ -1285,9 +1426,11 @@ class MailManager:
             normalized = self._normalize_group_name(new_name)
             if normalized != original_name and any(item.name == normalized for item in self.settings.custom_groups):
                 raise ValueError("目标分组已存在")
+            touched: list[MailAccount] = []
             for account in self.accounts:
                 if account.group_name == original_name:
                     account.group_name = normalized
+                    touched.append(account)
             target.name = normalized
             target.color = color.strip() or "#D6EAF8"
             target.priority = max(1, min(999, int(priority or 100)))
@@ -1295,11 +1438,14 @@ class MailManager:
             if original_name != normalized:
                 if original_name in self.settings.auto_receive_group_intervals:
                     self.settings.auto_receive_group_intervals[normalized] = self.settings.auto_receive_group_intervals.pop(original_name)
+                if original_name in self.settings.group_proxy_ids:
+                    self.settings.group_proxy_ids[normalized] = self.settings.group_proxy_ids.pop(original_name)
                 if original_name in self.last_group_auto_receive_at:
                     self.last_group_auto_receive_at[normalized] = self.last_group_auto_receive_at.pop(original_name)
                     self._persist_scheduler_state()
             self.settings.custom_groups = self._sort_groups(self.settings.custom_groups)
-            self._save_accounts_state()
+            if touched:
+                self._save_accounts_batch(touched)
             self.storage.save_settings(self.settings)
             self.log_event("info", "group", "update", normalized, "更新分组", {"original_name": original_name, "color": color, "priority": priority, "locked": bool(locked)})
             return settings_to_dict(self.settings)["custom_groups"]
@@ -1314,15 +1460,19 @@ class MailManager:
             ]
             if len(self.settings.custom_groups) == original_count:
                 raise ValueError("分组不存在")
+            touched: list[MailAccount] = []
             for account in self.accounts:
                 if account.group_name == group_name:
                     account.group_name = "未分组"
+                    touched.append(account)
             self.settings.auto_receive_group_intervals.pop(group_name, None)
+            self.settings.group_proxy_ids.pop(group_name, None)
             if group_name in self.last_group_auto_receive_at:
                 self.last_group_auto_receive_at.pop(group_name, None)
                 self._persist_scheduler_state()
             self.settings.custom_groups = self._sort_groups(self.settings.custom_groups)
-            self._save_accounts_state()
+            if touched:
+                self._save_accounts_batch(touched)
             self.storage.save_settings(self.settings)
             self.log_event("warn", "group", "delete", group_name, "删除分组", {"moved_to": "未分组"})
             return settings_to_dict(self.settings)["custom_groups"]
@@ -1339,7 +1489,7 @@ class MailManager:
             ):
                 raise ValueError("分组不存在，请先创建")
             account.group_name = normalized
-            self._save_accounts_state()
+            self._save_account(account)
             self.log_event("info", "account", "assign_group", email_addr, "修改邮箱分组", {"group_name": normalized})
 
     def batch_assign_group(self, emails: list[str], group_name: str) -> int:
@@ -1363,7 +1513,7 @@ class MailManager:
             for account in targets:
                 account.group_name = normalized
             if targets:
-                self._save_accounts_state()
+                self._save_accounts_batch(targets)
                 self.log_event(
                     "info",
                     "account",
@@ -1399,13 +1549,17 @@ class MailManager:
             normalized = self._normalize_tag_name(new_name)
             if normalized != original_name and any(item.name == normalized for item in self.settings.custom_tags):
                 raise ValueError("目标标签已存在")
+            touched: list[MailAccount] = []
             for account in self.accounts:
-                account.tags = [normalized if item == original_name else item for item in account.tags]
+                if original_name in account.tags:
+                    account.tags = [normalized if item == original_name else item for item in account.tags]
+                    touched.append(account)
             target.name = normalized
             target.color = color.strip() or "#BFDBFE"
             target.priority = max(1, min(999, int(priority or 100)))
             self.settings.custom_tags = self._sort_tags(self.settings.custom_tags)
-            self._save_accounts_state()
+            if touched:
+                self._save_accounts_batch(touched)
             self.storage.save_settings(self.settings)
             self.log_event("info", "tag", "update", normalized, "更新标签", {"original_name": original_name, "color": color, "priority": priority})
             return settings_to_dict(self.settings)["custom_tags"]
@@ -1418,10 +1572,14 @@ class MailManager:
             ]
             if len(self.settings.custom_tags) == original_count:
                 raise ValueError("标签不存在")
+            touched: list[MailAccount] = []
             for account in self.accounts:
-                account.tags = [item for item in account.tags if item != tag_name]
+                if tag_name in account.tags:
+                    account.tags = [item for item in account.tags if item != tag_name]
+                    touched.append(account)
             self.settings.custom_tags = self._sort_tags(self.settings.custom_tags)
-            self._save_accounts_state()
+            if touched:
+                self._save_accounts_batch(touched)
             self.storage.save_settings(self.settings)
             self.log_event("warn", "tag", "delete", tag_name, "删除标签")
             return settings_to_dict(self.settings)["custom_tags"]
@@ -1442,7 +1600,7 @@ class MailManager:
                 if name not in cleaned:
                     cleaned.append(name)
             account.tags = cleaned
-            self._save_accounts_state()
+            self._save_account(account)
             self.log_event("info", "account", "set_tags", email_addr, "设置邮箱标签", {"tags": cleaned})
             return account.tags
 
@@ -1471,7 +1629,7 @@ class MailManager:
                     if item not in current:
                         current.append(item)
                 account.tags = current
-            self._save_accounts_state()
+            self._save_account(account)
             self.log_event("info", "account", "patch_tags", email_addr, "更新邮箱标签", {"mode": mode, "tags": cleaned})
             return account.tags
 
@@ -1488,6 +1646,7 @@ class MailManager:
                     raise ValueError(f"标签不存在: {name}")
                 if name not in cleaned:
                     cleaned.append(name)
+            touched: list[MailAccount] = []
             for email_addr in emails:
                 account = self.find_account(email_addr)
                 if not account:
@@ -1502,9 +1661,10 @@ class MailManager:
                         if item not in current:
                             current.append(item)
                     account.tags = current
+                touched.append(account)
                 changed += 1
-            if changed:
-                self._save_accounts_state()
+            if touched:
+                self._save_accounts_batch(touched)
                 self.log_event("info", "account", "batch_patch_tags", "batch", "批量更新邮箱标签", {"mode": mode, "emails": emails, "tags": cleaned})
         return changed
 
@@ -1536,6 +1696,7 @@ class MailManager:
                 "flag_color": account.flag_color,
                 "tags": account.tags,
                 "note": account.note,
+                "proxy_id": account.proxy_id,
             }
 
     def update_account(self, original_email: str, payload: dict) -> dict:
@@ -1569,6 +1730,15 @@ class MailManager:
             account.group_name = next_group
             account.flag_color = str(payload.get("flag_color", account.flag_color))
             account.note = str(payload.get("note", account.note) or "").strip()
+            if "proxy_id" in payload:
+                raw_pid = payload.get("proxy_id")
+                if raw_pid in (None, "", 0, "0"):
+                    account.proxy_id = None
+                else:
+                    pid_int = int(raw_pid)
+                    if not self.storage.get_proxy(pid_int):
+                        raise ValueError("所选代理不存在")
+                    account.proxy_id = pid_int
             valid_names = {item.name for item in self.settings.custom_tags}
             tags_payload = payload.get("tags", account.tags)
             cleaned_tags: list[str] = []
@@ -1607,7 +1777,9 @@ class MailManager:
                 self.storage.remove_mail_cache(original_email)
                 self.storage.save_mail_cache(account)
                 self.storage.save_read_state(self.local_read_keys)
-            self._save_accounts_state()
+                self.storage.rename_account(original_email, account)
+            else:
+                self._save_account(account)
             self.rebuild_mail_pool()
             self.log_event("info", "account", "update", new_email, "编辑账号", {"original_email": original_email})
             return self.serialize_account(account, self.accounts.index(account) + 1)
@@ -1808,6 +1980,10 @@ class MailManager:
                 1,
                 int(payload.get("backup_keep_count", self.settings.backup_keep_count) or 10),
             )
+            if "backup_include_plaintext" in payload:
+                self.settings.backup_include_plaintext = bool(payload.get("backup_include_plaintext"))
+            if "group_proxy_ids" in payload:
+                self.settings.group_proxy_ids = normalize_group_proxy_ids(payload.get("group_proxy_ids"))
             self.settings.oauth_client_id = str(
                 payload.get("oauth_client_id", self.settings.oauth_client_id) or ""
             ).strip()
@@ -1818,9 +1994,14 @@ class MailManager:
             self.settings.telegram_enabled = bool(
                 payload.get("telegram_enabled", self.settings.telegram_enabled)
             )
-            self.settings.telegram_bot_token = str(
-                payload.get("telegram_bot_token", self.settings.telegram_bot_token) or ""
-            ).strip()
+            # Write-only secret handling: preserve stored secret unless explicitly updated or cleared
+            if payload.get("clear_telegram_bot_token"):
+                self.settings.telegram_bot_token = ""
+            else:
+                incoming_tg_token = str(payload.get("telegram_bot_token") or "").strip()
+                current_tg_masked = mask_secret(self.settings.telegram_bot_token)
+                if incoming_tg_token and incoming_tg_token != current_tg_masked:
+                    self.settings.telegram_bot_token = incoming_tg_token
             self.settings.telegram_chat_id = str(
                 payload.get("telegram_chat_id", self.settings.telegram_chat_id) or ""
             ).strip()
@@ -1870,9 +2051,13 @@ class MailManager:
                 payload.get("translate_provider", self.settings.translate_provider)
             )
             self.settings.translate_provider = translate_provider
-            self.settings.translate_api_key = str(
-                payload.get("translate_api_key", self.settings.translate_api_key) or ""
-            ).strip()
+            if payload.get("clear_translate_api_key"):
+                self.settings.translate_api_key = ""
+            else:
+                incoming_tr_key = str(payload.get("translate_api_key") or "").strip()
+                current_tr_masked = mask_secret(self.settings.translate_api_key)
+                if incoming_tr_key and incoming_tr_key != current_tr_masked:
+                    self.settings.translate_api_key = incoming_tr_key
             self.settings.translate_model = normalize_translate_model(
                 translate_provider,
                 payload.get("translate_model", self.settings.translate_model),
@@ -1930,7 +2115,7 @@ class MailManager:
                 self._persist_scheduler_state()
             self.storage.save_settings(self.settings)
             self.log_event("info", "settings", "update", "app_settings", "更新系统设置")
-            return settings_to_dict(self.settings)
+            return settings_to_admin_dict(self.settings)
 
     def open_mail(self, local_key: str) -> dict:
         need_fetch_attachments = False
@@ -1947,7 +2132,7 @@ class MailManager:
                 if account:
                     account.unseen_count = max(0, account.unseen_count - 1)
                     self.storage.upsert_mail_item(account.email, item)
-                self.storage.save_read_state(self.local_read_keys)
+                self.storage.add_read_keys([item.local_key])
             body_task = self.body_tasks.get(local_key)
             if item.body_text:
                 size = len(item.body_text.encode("utf-8", errors="ignore"))
@@ -1971,8 +2156,10 @@ class MailManager:
 
         if need_fetch_attachments and account_ref is not None and item_ref is not None:
             old_token = account_ref.token
+            proxy = self.resolve_account_proxy(account_ref)
             try:
-                att_meta = fetch_mail_attachments_metadata(account_ref, item_ref)
+                with use_proxy(proxy):
+                    att_meta = fetch_mail_attachments_metadata(account_ref, item_ref)
             except Exception:
                 att_meta = []
             with self.lock:
@@ -1983,7 +2170,7 @@ class MailManager:
                     self.storage.upsert_mail_item(account_ref.email, live_item)
                     result["mail"] = self.serialize_mail(live_item)
                 if account_ref.token != old_token:
-                    self._save_accounts_state()
+                    self._save_account(account_ref)
         return result
 
     def get_body_status(self, local_key: str) -> dict:
@@ -2009,14 +2196,16 @@ class MailManager:
             source = item.source
             old_token = account.token
         attachments_out: list[dict] = []
-        body_html, status, size, duration = fetch_mail_body(
-            account,
-            msg_id,
-            folder,
-            source,
-            mode="html",
-            attachments_out=attachments_out,
-        )
+        proxy = self.resolve_account_proxy(account)
+        with use_proxy(proxy):
+            body_html, status, size, duration = fetch_mail_body(
+                account,
+                msg_id,
+                folder,
+                source,
+                mode="html",
+                attachments_out=attachments_out,
+            )
         if status != "OK":
             self.log_event("error", "mail_body", "raw_load_failed", local_key, "原始正文加载失败", {"error": status, "source": source})
             raise ValueError(status)
@@ -2032,7 +2221,7 @@ class MailManager:
             if account:
                 self.storage.upsert_mail_item(account.email, item)
                 if account.token != old_token:
-                    self._save_accounts_state()
+                    self._save_account(account)
             self.log_event("info", "mail_body", "raw_load_success", local_key, "原始正文加载成功", {"source": source, "size": size, "duration": duration})
             return {"mail": self.serialize_mail(item)}
 
@@ -2045,10 +2234,12 @@ class MailManager:
             if not account:
                 raise ValueError("邮箱账号不存在")
             old_token = account.token
-        content, filename, content_type, status = download_mail_attachment(account, item, attachment_id)
+        proxy = self.resolve_account_proxy(account)
+        with use_proxy(proxy):
+            content, filename, content_type, status = download_mail_attachment(account, item, attachment_id)
         if account.token != old_token:
             with self.lock:
-                self._save_accounts_state()
+                self._save_account(account)
         if content is None or status != "OK":
             raise ValueError(status or "附件下载失败")
         return content, filename or "attachment", content_type or "application/octet-stream"
@@ -2062,10 +2253,12 @@ class MailManager:
             if not account:
                 raise ValueError("邮箱账号不存在")
             old_token = account.token
-        files, status = download_all_mail_attachments(account, item)
+        proxy = self.resolve_account_proxy(account)
+        with use_proxy(proxy):
+            files, status = download_all_mail_attachments(account, item)
         if account.token != old_token:
             with self.lock:
-                self._save_accounts_state()
+                self._save_account(account)
         if not files or status != "OK":
             raise ValueError(status or "打包下载附件失败")
         buf = io.BytesIO()
@@ -2113,7 +2306,9 @@ class MailManager:
 
         for account, items in by_account.values():
             old_token = account.token
-            acc_deleted, acc_errors = delete_mails_remote(account, items)
+            proxy = self.resolve_account_proxy(account)
+            with use_proxy(proxy):
+                acc_deleted, acc_errors = delete_mails_remote(account, items)
             deleted_keys.extend(acc_deleted)
             errors.extend(acc_errors)
             if account.token != old_token:
@@ -2122,18 +2317,22 @@ class MailManager:
         deleted_set = set(deleted_keys)
         if deleted_set or tokens_rotated:
             with self.lock:
+                touched_accounts: list[MailAccount] = []
                 if deleted_set:
                     for account, _ in by_account.values():
                         account.mails = [m for m in account.mails if m.local_key not in deleted_set]
                         account.unseen_count = sum(1 for m in account.mails if m.is_unread)
+                        touched_accounts.append(account)
                     for key in deleted_set:
                         self.mail_items.pop(key, None)
                         self.body_tasks.pop(key, None)
                         self.local_read_keys.discard(key)
                     self.storage.delete_mail_items(list(deleted_set))
-                    self.storage.save_read_state(self.local_read_keys)
+                    self.storage.remove_read_keys(list(deleted_set))
                     self.rebuild_mail_pool()
-                self._save_accounts_state()
+                else:
+                    touched_accounts = [acc for acc, _ in by_account.values()]
+                self._save_accounts_batch(touched_accounts)
                 self.log_event(
                     "info",
                     "mail",
@@ -2178,21 +2377,26 @@ class MailManager:
             for account, _ in by_account.values():
                 account.unseen_count = sum(1 for m in account.mails if m.is_unread)
             if updated_local:
-                self.storage.save_read_state(self.local_read_keys)
-                self._save_accounts_state()
+                if is_read:
+                    self.storage.add_read_keys(updated_local)
+                else:
+                    self.storage.remove_read_keys(updated_local)
+                self._save_accounts_batch([acc for acc, _ in by_account.values()])
 
         # Best-effort remote sync outside lock
         remote_errors: list[dict[str, str]] = []
-        tokens_rotated = False
+        rotated_accounts: list[MailAccount] = []
         for account, items in by_account.values():
             old_token = account.token
-            _, acc_errors = mark_mails_read_remote(account, items, is_read=is_read)
+            proxy = self.resolve_account_proxy(account)
+            with use_proxy(proxy):
+                _, acc_errors = mark_mails_read_remote(account, items, is_read=is_read)
             remote_errors.extend(acc_errors)
             if account.token != old_token:
-                tokens_rotated = True
-        if tokens_rotated:
+                rotated_accounts.append(account)
+        if rotated_accounts:
             with self.lock:
-                self._save_accounts_state()
+                self._save_accounts_batch(rotated_accounts)
         if updated_local:
             self._emit_event("mail_updated", {"updated_keys": updated_local, "is_read": is_read})
         return {
@@ -2215,12 +2419,14 @@ class MailManager:
             if not account:
                 raise ValueError("发件账号不存在")
             old_token = account.token
-        result = send_mail_via_graph(account, recipients, subject, body, cc=cc)
+        proxy = self.resolve_account_proxy(account)
+        with use_proxy(proxy):
+            result = send_mail_via_graph(account, recipients, subject, body, cc=cc)
         if account.token != old_token:
             with self.lock:
-                self._save_accounts_state()
+                self._save_account(account)
         self.log_event(
-            "info" if result.get("ok") else "warning",
+            "info" if result.get("ok") else "warn",
             "mail_send",
             "graph_send_success" if result.get("ok") else "graph_send_failed",
             account.email,
@@ -2250,6 +2456,50 @@ class MailManager:
         threshold = self._now_shanghai() + dt.timedelta(days=max(1, window_days))
         return expires_dt <= threshold
 
+    def start_token_refresh_async(
+        self,
+        trigger_source: str = "manual",
+        *,
+        only_expiring: bool = False,
+    ) -> dict:
+        with self.lock:
+            if self.token_refresh_running:
+                raise ValueError("Token 刷新任务正在执行")
+            self.token_refresh_status = {
+                "running": True,
+                "trigger_source": trigger_source,
+                "only_expiring": only_expiring,
+                "total": 0,
+                "done": 0,
+                "started_at": format_shanghai_time(self._now_shanghai()),
+                "finished_at": "",
+                "last_summary": self.token_refresh_status.get("last_summary"),
+                "last_error": "",
+            }
+
+        def _runner() -> None:
+            try:
+                summary = self.refresh_all_tokens(trigger_source=trigger_source, only_expiring=only_expiring)
+                with self.lock:
+                    self.token_refresh_status["running"] = False
+                    self.token_refresh_status["finished_at"] = format_shanghai_time(self._now_shanghai())
+                    self.token_refresh_status["last_summary"] = summary
+                    self.token_refresh_status["last_error"] = ""
+            except Exception as exc:
+                with self.lock:
+                    self.token_refresh_status["running"] = False
+                    self.token_refresh_status["finished_at"] = format_shanghai_time(self._now_shanghai())
+                    self.token_refresh_status["last_error"] = str(exc)
+            finally:
+                self._emit_event("token_refresh_updated", self.get_token_refresh_status())
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return self.get_token_refresh_status()
+
+    def get_token_refresh_status(self) -> dict:
+        with self.lock:
+            return dict(self.token_refresh_status)
+
     def refresh_all_tokens(
         self,
         trigger_source: str = "manual",
@@ -2275,6 +2525,18 @@ class MailManager:
                 accounts = all_oauth
             skipped_count = len(all_oauth) - len(accounts)
             locked_count = sum(1 for item in accounts if self._group_is_locked(item.group_name))
+            self.token_refresh_status.update(
+                {
+                    "running": True,
+                    "trigger_source": trigger_source,
+                    "only_expiring": only_expiring,
+                    "total": len(accounts),
+                    "done": 0,
+                    "started_at": format_shanghai_time(self._now_shanghai()),
+                    "finished_at": "",
+                    "last_error": "",
+                }
+            )
         self.log_event(
             "info",
             "token_refresh",
@@ -2294,20 +2556,22 @@ class MailManager:
             rotated_count = 0
             verified_unrotated_count = 0
             failed_count = 0
-            for account in accounts:
+            for idx, account in enumerate(accounts, start=1):
                 old_token = (account.token or "").strip()
                 imap_token = None
                 imap_message = "跳过"
                 graph_token = None
                 graph_message = "跳过"
-                if account.auth_method == "Graph API":
-                    graph_token, graph_message = get_graph_access_token(account, force_refresh=True)
-                    if not graph_token:
-                        imap_token, imap_message = get_oauth_access_token(account, force_refresh=True)
-                else:
-                    imap_token, imap_message = get_oauth_access_token(account, force_refresh=True)
-                    if not imap_token:
+                proxy = self.resolve_account_proxy(account)
+                with use_proxy(proxy):
+                    if account.auth_method == "Graph API":
                         graph_token, graph_message = get_graph_access_token(account, force_refresh=True)
+                        if not graph_token:
+                            imap_token, imap_message = get_oauth_access_token(account, force_refresh=True)
+                    else:
+                        imap_token, imap_message = get_oauth_access_token(account, force_refresh=True)
+                        if not imap_token:
+                            graph_token, graph_message = get_graph_access_token(account, force_refresh=True)
                 ok = bool(imap_token or graph_token)
                 rotated = ok and ((account.token or "").strip() != old_token)
                 if ok:
@@ -2328,8 +2592,10 @@ class MailManager:
                         "graph": graph_message,
                     }
                 )
+                with self.lock:
+                    self._save_account(account)
+                    self.token_refresh_status["done"] = idx
             with self.lock:
-                self._save_accounts_state()
                 self.last_token_refresh_run_at = time.time()
                 self._persist_scheduler_state()
             summary = {
@@ -2345,11 +2611,15 @@ class MailManager:
             }
             self.storage.append_refresh_history(trigger_source, summary)
             self.log_event("info", "token_refresh", "complete", trigger_source, "Token 刷新完成", summary)
+            with self.lock:
+                self.token_refresh_status["last_summary"] = summary
+                self.token_refresh_status["finished_at"] = format_shanghai_time(self._now_shanghai())
             self._emit_event("account_updated", {"source": "token_refresh"})
             return summary
         finally:
             with self.lock:
                 self.token_refresh_running = False
+                self.token_refresh_status["running"] = False
 
     def get_refresh_history(self, limit: int = 20) -> list[dict]:
         return self.storage.load_refresh_history(limit)
@@ -2390,17 +2660,22 @@ class MailManager:
             if self.backup_running:
                 raise ValueError("备份任务正在执行")
             self.backup_running = True
-            accounts_payload = [account_to_dict(account) for account in self.accounts] if include_accounts else []
-            settings_payload = settings_to_dict(self.settings)
+            accounts_payload = (
+                [self.storage.encrypt_account_for_backup(account) for account in self.accounts]
+                if include_accounts
+                else []
+            )
+            settings_payload = self.storage.encrypt_settings_for_backup(self.settings)
             if not include_taxonomy:
                 settings_payload["custom_groups"] = []
                 settings_payload["custom_tags"] = []
+            include_plaintext = bool(self.settings.backup_include_plaintext)
             account_lines = (
                 [
                     f"{account.email}---{account.password}---{account.auth_code_or_client_id}---{account.token}"
                     for account in self.accounts
                 ]
-                if include_accounts
+                if (include_accounts and include_plaintext)
                 else []
             )
             directory_setting = self.settings.backup_directory.strip() or "backups"
@@ -2413,7 +2688,9 @@ class MailManager:
             file_path = backup_dir / f"easymail-backup-{timestamp}.zip"
             files_list: list[str] = []
             if include_accounts:
-                files_list.extend(["accounts-plain.txt", "accounts.json"])
+                if include_plaintext:
+                    files_list.append("accounts-plain.txt")
+                files_list.append("accounts.json")
             if include_settings or include_taxonomy:
                 files_list.append("settings.json")
             if include_logs:
@@ -2423,14 +2700,18 @@ class MailManager:
                 "created_at": shanghai_now.isoformat(),
                 "trigger_source": trigger_source,
                 "account_count": len(accounts_payload),
+                "encrypted": True,
+                "include_plaintext": include_plaintext,
+                "key_fingerprint": self.storage.crypto.master_key_fingerprint,
                 "files": files_list,
             }
             with zipfile.ZipFile(file_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                 if include_accounts:
-                    archive.writestr(
-                        "accounts-plain.txt",
-                        "\n".join(account_lines),
-                    )
+                    if include_plaintext:
+                        archive.writestr(
+                            "accounts-plain.txt",
+                            "\n".join(account_lines),
+                        )
                     archive.writestr(
                         "accounts.json",
                         json.dumps(accounts_payload, ensure_ascii=False, indent=2),
@@ -2450,6 +2731,7 @@ class MailManager:
                     "manifest.json",
                     json.dumps(manifest, ensure_ascii=False, indent=2),
                 )
+            chmod_private(file_path)
             backup_files = sorted(backup_dir.glob("easymail-backup-*.zip"), reverse=True)
             for old_file in backup_files[keep_count:]:
                 old_file.unlink(missing_ok=True)
@@ -2505,23 +2787,39 @@ class MailManager:
             raise ValueError("备份文件不是有效的 ZIP 压缩包") from exc
 
         with archive:
+            max_uncompressed_bytes = 50 * 1024 * 1024
+            total_uncompressed = 0
+            for info in archive.infolist():
+                if info.filename.startswith("/") or ".." in Path(info.filename).parts:
+                    raise ValueError("备份包包含非法文件路径")
+                total_uncompressed += max(0, int(info.file_size))
+                if total_uncompressed > max_uncompressed_bytes:
+                    raise ValueError("备份包解压体积超过 50 MB 上限，已拒绝恢复")
             names = set(archive.namelist())
             if "accounts.json" not in names or "settings.json" not in names:
                 raise ValueError("备份包缺少必要文件 accounts.json 或 settings.json")
             try:
-                accounts_payload = json.loads(archive.read("accounts.json").decode("utf-8"))
-                settings_payload = json.loads(archive.read("settings.json").decode("utf-8"))
+                raw_accounts_payload = json.loads(archive.read("accounts.json").decode("utf-8"))
+                raw_settings_payload = json.loads(archive.read("settings.json").decode("utf-8"))
             except Exception as exc:
                 raise ValueError("备份包内容解析失败") from exc
 
-        if not isinstance(accounts_payload, list) or not isinstance(settings_payload, dict):
+        if not isinstance(raw_accounts_payload, list) or not isinstance(raw_settings_payload, dict):
             raise ValueError("备份包格式无效")
+
+        try:
+            decrypted_accounts_payload = [
+                self.storage.decrypt_account_dict(item)
+                for item in raw_accounts_payload
+                if isinstance(item, dict)
+            ]
+            decrypted_settings_payload = self.storage.decrypt_settings_dict(raw_settings_payload)
+        except CryptoError as exc:
+            raise ValueError(f"加密备份解密失败，请确认使用同一主密钥（EASYMAIL_MASTER_KEY / master.key）：{exc}") from exc
 
         restored_accounts: list[MailAccount] = []
         seen_emails: set[str] = set()
-        for item in accounts_payload:
-            if not isinstance(item, dict):
-                continue
+        for item in decrypted_accounts_payload:
             account = account_from_dict(item)
             if not account:
                 continue
@@ -2531,7 +2829,7 @@ class MailManager:
             seen_emails.add(key)
             restored_accounts.append(account)
 
-        restored_settings = settings_from_dict(settings_payload)
+        restored_settings = settings_from_dict(decrypted_settings_payload)
 
         with self.lock:
             self.accounts = restored_accounts
@@ -2558,6 +2856,8 @@ class MailManager:
             self.last_token_refresh_run_at = 0.0
             self.last_backup_run_at = time.time()
             self._persist_scheduler_state()
+            skipped_locked = 0
+            queued_login_count = 0
             for account in self.accounts:
                 account.status = "待登录"
                 account.last_error = ""
@@ -2565,7 +2865,11 @@ class MailManager:
                 account.cached_access_expire_at = 0.0
                 account.cached_graph_access_token = ""
                 account.cached_graph_access_expire_at = 0.0
+                if self._group_is_locked(account.group_name):
+                    skipped_locked += 1
+                    continue
                 self.enqueue_login(account)
+                queued_login_count += 1
             self.log_event(
                 "warn",
                 "backup",
@@ -2574,6 +2878,8 @@ class MailManager:
                 "恢复完整备份",
                 {
                     "accounts": len(self.accounts),
+                    "queued_login": queued_login_count,
+                    "skipped_locked": skipped_locked,
                     "custom_groups": len(self.settings.custom_groups),
                     "custom_tags": len(self.settings.custom_tags),
                 },
@@ -2582,6 +2888,8 @@ class MailManager:
 
         return {
             "accounts": len(restored_accounts),
+            "queued_login": queued_login_count,
+            "skipped_locked": skipped_locked,
             "custom_groups": len(restored_settings.custom_groups),
             "custom_tags": len(restored_settings.custom_tags),
         }
@@ -2682,34 +2990,41 @@ class MailManager:
     def login_worker(self) -> None:
         while True:
             _, _, account = self.login_q.get()
+            acc_lock = self._get_account_lock(account.email)
             try:
-                with self.lock:
-                    self.login_busy_email = account.email
-                    account.status = "登录中"
-                success, method, err = probe_account_login(account)
-                with self.lock:
-                    if success:
-                        account.status = "登录成功"
-                        account.auth_method = method or "-"
-                        account.last_error = ""
-                        self.enqueue_receive(account, priority=20, incremental=False)
-                        self.log_event("info", "auth", "login_success", account.email, "邮箱登录成功", {"method": method or "-"})
-                    else:
-                        account.status = "登录失败"
-                        account.last_error = err
-                        self.log_event("error", "auth", "login_failed", account.email, "邮箱登录失败", {"error": err})
-                    account.last_check = format_shanghai_time(self._now_shanghai())
-                    self._save_accounts_state()
+                with acc_lock:
+                    with self.lock:
+                        self.login_busy_emails.add(account.email)
+                        self.login_busy_email = "、".join(sorted(self.login_busy_emails))
+                        account.status = "登录中"
+                    proxy = self.resolve_account_proxy(account)
+                    with use_proxy(proxy):
+                        success, method, err = probe_account_login(account)
+                    with self.lock:
+                        if success:
+                            account.status = "登录成功"
+                            account.auth_method = method or "-"
+                            account.last_error = ""
+                            self.enqueue_receive(account, priority=20, incremental=False)
+                            self.log_event("info", "auth", "login_success", account.email, "邮箱登录成功", {"method": method or "-"})
+                        else:
+                            account.status = "登录失败"
+                            account.last_error = err
+                            self.log_event("error", "auth", "login_failed", account.email, "邮箱登录失败", {"error": err})
+                        account.last_check = format_shanghai_time(self._now_shanghai())
+                        self._save_account(account)
             except Exception as exc:
                 with self.lock:
                     account.status = "登录失败"
                     account.last_error = str(exc)
                     account.last_check = format_shanghai_time(self._now_shanghai())
+                    self._save_account(account)
                 self.log_event("error", "auth", "login_worker_error", account.email, "登录队列异常", {"error": str(exc)})
             finally:
                 with self.lock:
                     self.login_done += 1
-                    self.login_busy_email = ""
+                    self.login_busy_emails.discard(account.email)
+                    self.login_busy_email = "、".join(sorted(self.login_busy_emails))
                     self.queued_login.discard(account.email)
                 self._emit_event("account_updated", {"email": account.email})
 
@@ -2719,65 +3034,70 @@ class MailManager:
             _, _, account, incremental = work_queue.get()
             instant_notifications: list[dict[str, str]] = []
             new_count = 0
+            acc_lock = self._get_account_lock(account.email)
             try:
-                with self.lock:
-                    self.receive_busy_emails.add(account.email)
-                    self.receive_busy_email = "、".join(sorted(self.receive_busy_emails))
-                    account.status = "收信中"
-                    existing_mails = list(account.mails)
-                    local_read_keys = set(self.local_read_keys)
-                    existing_keys = {item.local_key for item in existing_mails}
-                self._emit_event("queue_updated", {"email": account.email, "status": "收信中"})
-                unseen, mails, message = fetch_mails_once(
-                    account,
-                    local_read_keys,
-                    existing_mails,
-                    incremental=incremental,
-                )
-                with self.lock:
-                    account.mails = mails
-                    self._deduplicate_account_mails(account)
-                    account.unseen_count = sum(1 for item in account.mails if item.is_unread)
-                    account.last_check = format_shanghai_time(self._now_shanghai())
-                    new_items = [item for item in account.mails if item.local_key not in existing_keys]
-                    new_count = len(new_items)
-                    codes_changed = any(self.refresh_verification_codes(item) for item in account.mails)
-                    auto_body_queued = 0
-                    if "成功" in message:
-                        for item in new_items:
-                            if not item.body_text:
-                                self.enqueue_body(account, item)
-                                auto_body_queued += 1
-                        account.status = "登录成功"
-                        account.last_error = ""
-                        # Rebuild mail pool FIRST so Web UI sees new mail before TG fires
-                        self.rebuild_mail_pool()
-                        instant_notifications = self._queue_mail_notifications(account, new_items)
-                        if new_items:
-                            self.log_event(
-                                "info",
-                                "mail_fetch",
-                                "receive_success",
-                                account.email,
-                                f"收到 {len(new_items)} 封新邮件",
-                                {"new_count": len(new_items), "unseen": account.unseen_count, "method": account.auth_method, "incremental": incremental},
-                            )
-                    else:
-                        account.status = "收信失败"
-                        account.last_error = message
-                        self.rebuild_mail_pool()
-                        self.log_event("error", "mail_fetch", "receive_failed", account.email, "收件失败", {"error": message})
-                    self.storage.save_mail_cache(account)
-                    if codes_changed:
-                        self.log_event("info", "verification", "extract_headers", account.email, "验证码标题提取完成")
-                    if auto_body_queued:
-                        self.log_event("info", "mail_body", "auto_body_queue", account.email, "新邮件正文已自动排队", {"queued": auto_body_queued})
-                    self._save_accounts_state()
+                with acc_lock:
+                    with self.lock:
+                        self.receive_busy_emails.add(account.email)
+                        self.receive_busy_email = "、".join(sorted(self.receive_busy_emails))
+                        account.status = "收信中"
+                        existing_mails = list(account.mails)
+                        local_read_keys = set(self.local_read_keys)
+                        existing_keys = {item.local_key for item in existing_mails}
+                    self._emit_event("queue_updated", {"email": account.email, "status": "收信中"})
+                    proxy = self.resolve_account_proxy(account)
+                    with use_proxy(proxy):
+                        unseen, mails, message = fetch_mails_once(
+                            account,
+                            local_read_keys,
+                            existing_mails,
+                            incremental=incremental,
+                        )
+                    with self.lock:
+                        account.mails = mails
+                        self._deduplicate_account_mails(account)
+                        account.unseen_count = sum(1 for item in account.mails if item.is_unread)
+                        account.last_check = format_shanghai_time(self._now_shanghai())
+                        new_items = [item for item in account.mails if item.local_key not in existing_keys]
+                        new_count = len(new_items)
+                        codes_changed = any(self.refresh_verification_codes(item) for item in account.mails)
+                        auto_body_queued = 0
+                        if "成功" in message:
+                            for item in new_items:
+                                if not item.body_text:
+                                    self.enqueue_body(account, item)
+                                    auto_body_queued += 1
+                            account.status = "登录成功"
+                            account.last_error = ""
+                            # Rebuild mail pool FIRST so Web UI sees new mail before TG fires
+                            self.rebuild_mail_pool()
+                            instant_notifications = self._queue_mail_notifications(account, new_items)
+                            if new_items:
+                                self.log_event(
+                                    "info",
+                                    "mail_fetch",
+                                    "receive_success",
+                                    account.email,
+                                    f"收到 {len(new_items)} 封新邮件",
+                                    {"new_count": len(new_items), "unseen": account.unseen_count, "method": account.auth_method, "incremental": incremental},
+                                )
+                        else:
+                            account.status = "收信失败"
+                            account.last_error = message
+                            self.rebuild_mail_pool()
+                            self.log_event("error", "mail_fetch", "receive_failed", account.email, "收件失败", {"error": message})
+                        self.storage.save_mail_cache(account)
+                        if codes_changed:
+                            self.log_event("info", "verification", "extract_headers", account.email, "验证码标题提取完成")
+                        if auto_body_queued:
+                            self.log_event("info", "mail_body", "auto_body_queue", account.email, "新邮件正文已自动排队", {"queued": auto_body_queued})
+                        self._save_account(account)
             except Exception as exc:
                 with self.lock:
                     account.status = "收信失败"
                     account.last_error = str(exc)
                     account.last_check = format_shanghai_time(self._now_shanghai())
+                    self._save_account(account)
                 self.log_event("error", "mail_fetch", "receive_worker_error", account.email, "收件队列异常", {"error": str(exc)})
             finally:
                 with self.lock:
@@ -2811,15 +3131,17 @@ class MailManager:
 
                 old_token = account.token
                 attachments_out: list[dict] = []
-                body, status, size, duration = fetch_mail_body(
-                    account,
-                    item.msg_id,
-                    item.folder,
-                    item.source,
-                    progress_callback=progress_callback,
-                    mode="text",
-                    attachments_out=attachments_out,
-                )
+                proxy = self.resolve_account_proxy(account)
+                with use_proxy(proxy):
+                    body, status, size, duration = fetch_mail_body(
+                        account,
+                        item.msg_id,
+                        item.folder,
+                        item.source,
+                        progress_callback=progress_callback,
+                        mode="text",
+                        attachments_out=attachments_out,
+                    )
                 with self.lock:
                     task = self.body_tasks.setdefault(item.local_key, BodyTask())
                     task.size = size
@@ -2837,14 +3159,14 @@ class MailManager:
                         task.status = "正文已缓存"
                         self.storage.upsert_mail_item(account.email, item)
                         if account.token != old_token:
-                            self._save_accounts_state()
+                            self._save_account(account)
                         self.log_event("info", "mail_body", "load_success", item.local_key, "邮件正文加载成功", {"source": item.source, "size": size})
                         if codes_changed and item.verification_codes:
                             self.log_event("info", "verification", "extract_body", item.local_key, "验证码正文提取完成", {"codes": len(item.verification_codes)})
                     else:
                         task.state = "error"
                         if account.token != old_token:
-                            self._save_accounts_state()
+                            self._save_account(account)
                         self.log_event("error", "mail_body", "load_failed", item.local_key, "邮件正文加载失败", {"error": status, "source": item.source})
             except Exception as exc:
                 with self.lock:

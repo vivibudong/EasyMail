@@ -9,13 +9,11 @@ export interface ApiResponse<T> {
 
 export const apiClient = axios.create({
   baseURL: apiBase,
+  withCredentials: true,
 })
 
 apiClient.interceptors.request.use((request) => {
-  const token = localStorage.getItem('easymail-token')
-  if (token) {
-    request.headers.Authorization = `Bearer ${token}`
-  }
+  request.headers['X-EasyMail'] = '1'
   return request
 })
 

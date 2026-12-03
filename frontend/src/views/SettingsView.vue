@@ -114,14 +114,32 @@
 
             <template v-if="selectedTranslateProvider?.requires_api_key">
               <label class="space-y-2 md:col-span-2">
-                <span class="input-label mb-0">API Key</span>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="input-label mb-0">API Key</span>
+                  <div v-if="form.translate_has_api_key && !form.clear_translate_api_key" class="flex items-center gap-2 text-xs">
+                    <span class="rounded-full bg-emerald-50 px-2.5 py-0.5 font-mono text-emerald-700 dark:bg-emerald-900/20 dark:text-emerald-300">
+                      已加密保存：{{ form.translate_api_key_masked || '********' }}
+                    </span>
+                    <button
+                      type="button"
+                      class="text-red-500 hover:underline"
+                      @click="form.clear_translate_api_key = true; form.translate_api_key = ''"
+                    >
+                      清除密钥
+                    </button>
+                  </div>
+                  <span v-else-if="form.clear_translate_api_key" class="text-xs text-amber-600 dark:text-amber-400">
+                    保存后将清空已存 API Key
+                  </span>
+                </div>
                 <div class="flex gap-2">
                   <input
                     v-model.trim="form.translate_api_key"
                     class="input flex-1 font-mono text-xs"
                     :type="showTranslateApiKey ? 'text' : 'password'"
                     autocomplete="off"
-                    placeholder="请填写所选翻译服务的官方 API Key"
+                    :placeholder="form.translate_has_api_key && !form.clear_translate_api_key ? '留空则保持当前已加密密钥不变，输入新值可替换' : '请填写所选翻译服务的官方 API Key'"
+                    @input="() => { if (form.translate_api_key) form.clear_translate_api_key = false }"
                   />
                   <button
                     type="button"
@@ -236,8 +254,32 @@
             </label>
 
             <label class="space-y-2">
-              <span class="input-label mb-0">Telegram Bot Token</span>
-              <input v-model="form.telegram_bot_token" class="input" type="text" placeholder="123456:ABC..." />
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="input-label mb-0">Telegram Bot Token</span>
+                <div v-if="form.telegram_has_bot_token && !form.clear_telegram_bot_token" class="flex items-center gap-2 text-xs">
+                  <span class="rounded-full bg-emerald-50 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:bg-emerald-900/20 dark:text-emerald-300">
+                    已加密：{{ form.telegram_bot_token_masked || '********' }}
+                  </span>
+                  <button
+                    type="button"
+                    class="text-red-500 hover:underline"
+                    @click="form.clear_telegram_bot_token = true; form.telegram_bot_token = ''"
+                  >
+                    清除
+                  </button>
+                </div>
+                <span v-else-if="form.clear_telegram_bot_token" class="text-xs text-amber-600 dark:text-amber-400">
+                  保存后清空
+                </span>
+              </div>
+              <input
+                v-model="form.telegram_bot_token"
+                class="input font-mono text-xs"
+                type="password"
+                autocomplete="off"
+                :placeholder="form.telegram_has_bot_token && !form.clear_telegram_bot_token ? '留空保持已加密 Token 不变，输入新值可替换' : '123456:ABC...'"
+                @input="() => { if (form.telegram_bot_token) form.clear_telegram_bot_token = false }"
+              />
             </label>
 
             <label class="space-y-2">
@@ -710,6 +752,10 @@
               <span class="input-label mb-0">备份目录</span>
               <input v-model="form.backup_directory" class="input" type="text" />
             </label>
+            <label class="inline-flex items-center gap-2 text-sm text-gray-700 dark:text-dark-300 md:col-span-2">
+              <input v-model="form.backup_include_plaintext" type="checkbox" />
+              备份 ZIP 中额外附带明文 accounts-plain.txt（默认关闭，推荐仅使用 AES-256-GCM 密文备份）
+            </label>
           </div>
 
           <div class="card-footer space-y-4">
@@ -727,8 +773,379 @@
               />
             </div>
             <div class="space-y-2 text-xs leading-6 text-gray-500 dark:text-dark-400">
-              <p>完整备份会生成一个 ZIP，内含账号明文备份、结构化账号备份和系统设置备份。</p>
-              <p>恢复时不会恢复邮件缓存、正文缓存和已读状态，只恢复账号与设置，并自动重新登录。</p>
+              <p>完整备份会生成一个权限为 0600 的 ZIP，账号凭据与第三方密钥默认以 AES-256-GCM（enc:v1:）密文保存；恢复时请确保保留同一主密钥（EASYMAIL_MASTER_KEY / data/master.key），同时兼容恢复历史明文备份。</p>
+              <p>恢复时不会恢复邮件缓存与已读状态，仅恢复账号与设置，并自动跳过已锁定分组的重新登录。</p>
+            </div>
+          </div>
+        </section>
+
+        <section v-else-if="currentSection === 'proxies'" class="space-y-6">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">代理服务器管理</h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-dark-400">
+                支持 HTTP / HTTPS / SOCKS5 / SOCKS4 代理，可按单个邮箱或分组绑定，也可供 MCP OAuth 读取客户端元数据（CIMD）时使用；代理密码经 AES-256-GCM 静态加密。
+              </p>
+            </div>
+
+            <div class="card-body space-y-5">
+              <div class="grid gap-3 md:grid-cols-6">
+                <label class="space-y-1 md:col-span-2">
+                  <span class="input-label mb-0">名称</span>
+                  <input v-model.trim="proxyForm.name" class="input" type="text" placeholder="例如：美区住宅代理" />
+                </label>
+                <label class="space-y-1">
+                  <span class="input-label mb-0">协议</span>
+                  <select v-model="proxyForm.protocol" class="input">
+                    <option value="socks5">SOCKS5</option>
+                    <option value="http">HTTP</option>
+                    <option value="https">HTTPS</option>
+                    <option value="socks4">SOCKS4</option>
+                  </select>
+                </label>
+                <label class="space-y-1 md:col-span-2">
+                  <span class="input-label mb-0">主机地址</span>
+                  <input v-model.trim="proxyForm.host" class="input font-mono text-xs" type="text" placeholder="127.0.0.1 或 proxy.example.com" />
+                </label>
+                <label class="space-y-1">
+                  <span class="input-label mb-0">端口</span>
+                  <input v-model.number="proxyForm.port" class="input" type="number" min="1" max="65535" placeholder="1080" />
+                </label>
+                <label class="space-y-1 md:col-span-3">
+                  <span class="input-label mb-0">用户名（可选）</span>
+                  <input v-model.trim="proxyForm.username" class="input" type="text" autocomplete="off" />
+                </label>
+                <label class="space-y-1 md:col-span-3">
+                  <span class="input-label mb-0">密码（可选）</span>
+                  <input
+                    v-model="proxyForm.password"
+                    class="input"
+                    type="password"
+                    autocomplete="off"
+                    :placeholder="editingProxyId ? '留空保留原加密密码' : '无认证可留空'"
+                  />
+                </label>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button class="btn btn-primary btn-sm" :disabled="savingProxy" @click="handleSaveProxy">
+                  {{ savingProxy ? '保存中...' : editingProxyId ? '更新代理' : '添加代理' }}
+                </button>
+                <button v-if="editingProxyId" class="btn btn-secondary btn-sm" @click="resetProxyForm">
+                  取消编辑
+                </button>
+              </div>
+
+              <div class="overflow-x-auto rounded-2xl border border-gray-100 dark:border-dark-700">
+                <table class="min-w-full text-left text-sm">
+                  <thead class="bg-gray-50 text-xs text-gray-500 dark:bg-dark-800 dark:text-dark-400">
+                    <tr>
+                      <th class="px-4 py-3">名称</th>
+                      <th class="px-4 py-3">地址</th>
+                      <th class="px-4 py-3">认证</th>
+                      <th class="px-4 py-3">绑定账号</th>
+                      <th class="px-4 py-3">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
+                    <tr v-for="item in proxies" :key="item.id">
+                      <td class="px-4 py-3 font-medium text-gray-900 dark:text-white">{{ item.name }}</td>
+                      <td class="px-4 py-3 font-mono text-xs text-gray-600 dark:text-dark-300">
+                        {{ item.protocol }}://{{ item.host }}:{{ item.port }}
+                      </td>
+                      <td class="px-4 py-3 text-xs text-gray-500 dark:text-dark-400">
+                        {{ item.username ? `${item.username}${item.has_password ? ' (已加密密码)' : ''}` : '无认证' }}
+                      </td>
+                      <td class="px-4 py-3 text-xs text-gray-500 dark:text-dark-400">{{ item.account_count }}</td>
+                      <td class="px-4 py-3">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <button
+                            class="btn btn-secondary btn-sm"
+                            :disabled="testingProxyId === item.id"
+                            @click="handleTestProxy(item)"
+                          >
+                            {{ testingProxyId === item.id ? '测速中...' : '测试' }}
+                          </button>
+                          <button class="btn btn-secondary btn-sm" @click="startEditProxy(item)">编辑</button>
+                          <button class="btn btn-danger btn-sm" @click="handleDeleteProxy(item)">删除</button>
+                        </div>
+                      </td>
+                    </tr>
+                    <tr v-if="!proxies.length">
+                      <td colspan="5" class="px-4 py-6 text-center text-xs text-gray-500 dark:text-dark-400">
+                        暂无代理配置。添加后可在下方按分组绑定，或在工作台账号右键「编辑账号」单独指定。
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="text-base font-semibold text-gray-900 dark:text-white">按分组默认代理</h3>
+              <p class="mt-1 text-xs text-gray-500 dark:text-dark-400">
+                账号未单独指定代理时，将自动沿用所属分组的代理配置（记得点击底部「保存设置」生效）。
+              </p>
+            </div>
+            <div class="card-body grid gap-3 sm:grid-cols-2">
+              <label
+                v-for="groupName in proxyGroupNames"
+                :key="groupName"
+                class="flex items-center justify-between gap-3 rounded-xl border border-gray-200 px-3 py-2 dark:border-dark-700"
+              >
+                <span class="text-sm font-medium text-gray-700 dark:text-dark-200">{{ groupName }}</span>
+                <select
+                  class="input w-48 py-1 text-xs"
+                  :value="form.group_proxy_ids?.[groupName] || ''"
+                  @change="onGroupProxyChange(groupName, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">直连（不使用代理）</option>
+                  <option v-for="p in proxies" :key="p.id" :value="p.id">
+                    {{ p.name }} ({{ p.protocol }})
+                  </option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <section v-else-if="currentSection === 'mcp'" class="space-y-6">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">远程 MCP 服务器与 OAuth 2.1（Meta Muse / ChatGPT / Claude / Grok）</h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-dark-400">
+                通过标准 Streamable HTTP MCP + OAuth 2.1，将 EasyMail 接入 Meta Muse、ChatGPT dots、Claude Duet、Grok Bot 等主动型 AI 助手（仅开放读信、查验证码、触发收件与标星/已读，绝不开放删信和发信）。
+              </p>
+            </div>
+
+            <div class="card-body space-y-5">
+              <div class="rounded-2xl border border-sky-200 bg-sky-50/70 p-4 dark:border-sky-900/50 dark:bg-sky-900/15">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="text-xs font-semibold text-sky-900 dark:text-sky-200">远程 MCP 服务器地址</div>
+                    <div class="mt-1 font-mono text-sm text-sky-700 dark:text-sky-300">{{ effectiveMcpEndpoint }}</div>
+                  </div>
+                  <button class="btn btn-secondary btn-sm" @click="copyText(effectiveMcpEndpoint, 'MCP 地址已复制')">
+                    复制地址
+                  </button>
+                </div>
+                <div class="mt-3 space-y-1 text-xs leading-5 text-sky-800/90 dark:text-sky-200/80">
+                  <p><b>Meta Muse 接入步骤：</b>1) 下方开启 OAuth 并填写公网 HTTPS 域名；2) 在 Muse → Settings → Connectors → Add custom connector 粘贴上方 MCP 地址；3) 把 Muse 页面显示的回调 URL（Redirect URI）添加到下方客户端白名单并保存；4) 点击连接并跳转回 EasyMail 勾选权限与分组完成授权。</p>
+                  <p><b>Claude Code / Cursor（免 OAuth）：</b>可直接在「API」页创建一个含 <code>read:accounts</code>、<code>read:mails</code>、<code>task:receive</code> 的 <code>em_xxx</code> Token，通过 <code>Authorization: Bearer em_xxx</code> 连接同一 MCP 地址。</p>
+                </div>
+              </div>
+
+              <div class="grid gap-4 md:grid-cols-2">
+                <label class="inline-flex items-center gap-2 text-sm font-medium text-gray-800 dark:text-dark-100 md:col-span-2">
+                  <input v-model="mcpForm.enabled" type="checkbox" />
+                  启用 MCP OAuth 2.1 授权服务器（保存后立即生效，无需重启）
+                </label>
+
+                <label class="space-y-1.5">
+                  <span class="input-label mb-0">对外公网 HTTPS 地址（Issuer / PUBLIC_URL）</span>
+                  <input
+                    v-model.trim="mcpForm.public_url"
+                    class="input font-mono text-xs"
+                    type="url"
+                    placeholder="https://mail.135247.xyz"
+                  />
+                  <span class="text-[11px] text-gray-500 dark:text-dark-400">只需协议与域名，不带末尾斜杠或 /mcp。</span>
+                </label>
+
+                <label class="space-y-1.5">
+                  <span class="input-label mb-0">读取 CIMD / JWKS 时使用的出站代理（可选）</span>
+                  <select v-model="mcpForm.fetch_proxy_id" class="input text-xs">
+                    <option :value="null">直连（海外/香港服务器推荐）</option>
+                    <option v-for="p in proxies" :key="p.id" :value="p.id">
+                      {{ p.name }} ({{ p.protocol }}://{{ p.host }}:{{ p.port }})
+                    </option>
+                  </select>
+                </label>
+
+                <label class="space-y-1.5">
+                  <span class="input-label mb-0">权限不足响应模式</span>
+                  <select v-model="mcpForm.scope_challenge" class="input text-xs">
+                    <option value="http">HTTP 403 + WWW-Authenticate（标准推荐）</option>
+                    <option value="tool">工具返回 isError + _meta 提示（兼容部分客户端）</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="space-y-3 rounded-2xl border border-gray-200 p-4 dark:border-dark-700">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="text-sm font-semibold text-gray-900 dark:text-white">允许的 OAuth 客户端白名单</div>
+                    <p class="text-xs text-gray-500 dark:text-dark-400">
+                      仅白名单中的客户端及精确匹配的回调地址允许发起授权，支持「预注册客户端」与「CIMD 元数据 URL」两种方式。
+                    </p>
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    <button type="button" class="btn btn-secondary btn-sm text-xs" @click="applyMcpPreset('muse')">+ 预填 Meta Muse</button>
+                    <button type="button" class="btn btn-secondary btn-sm text-xs" @click="applyMcpPreset('claude')">+ 预填 Claude Duet</button>
+                    <button type="button" class="btn btn-secondary btn-sm text-xs" @click="applyMcpPreset('grok')">+ 预填 Grok Bot</button>
+                    <button type="button" class="btn btn-secondary btn-sm text-xs" @click="applyMcpPreset('chatgpt')">+ CIMD (ChatGPT)</button>
+                  </div>
+                </div>
+
+                <div class="grid gap-3 rounded-xl bg-gray-50/80 p-3 dark:bg-dark-800/50 md:grid-cols-2">
+                  <label class="space-y-1">
+                    <span class="text-xs font-medium text-gray-600 dark:text-dark-300">客户端类型</span>
+                    <select v-model="newMcpClient.type" class="input text-xs">
+                      <option value="static">预注册客户端（自定义 Client ID，适配 Muse / Claude / Grok）</option>
+                      <option value="cimd">元数据文档 CIMD（Client ID 为 HTTPS JSON URL，适配 ChatGPT）</option>
+                    </select>
+                  </label>
+                  <label class="space-y-1">
+                    <span class="text-xs font-medium text-gray-600 dark:text-dark-300">显示名称</span>
+                    <input v-model.trim="newMcpClient.name" class="input text-xs" type="text" placeholder="例如：Meta Muse" />
+                  </label>
+                  <label class="space-y-1 md:col-span-2">
+                    <span class="text-xs font-medium text-gray-600 dark:text-dark-300">
+                      {{ newMcpClient.type === 'cimd' ? '客户端元数据 URL（Client ID）' : 'Client ID（自定义后填回助手页面）' }}
+                    </span>
+                    <div class="flex gap-2">
+                      <input
+                        v-model.trim="newMcpClient.client_id"
+                        class="input flex-1 font-mono text-xs"
+                        type="text"
+                        :placeholder="newMcpClient.type === 'cimd' ? 'https://chatgpt.com/...' : '例如：meta-muse'"
+                      />
+                      <button
+                        v-if="newMcpClient.type === 'cimd'"
+                        type="button"
+                        class="btn btn-secondary btn-sm shrink-0"
+                        :disabled="inspectingCimd"
+                        @click="handleInspectCimd"
+                      >
+                        {{ inspectingCimd ? '读取中...' : '读取元数据' }}
+                      </button>
+                    </div>
+                  </label>
+                  <label v-if="newMcpClient.type === 'static'" class="space-y-1 md:col-span-2">
+                    <span class="text-xs font-medium text-gray-600 dark:text-dark-300">Client Secret（可选，公共 PKCE 客户端留空即可）</span>
+                    <input v-model.trim="newMcpClient.client_secret" class="input font-mono text-xs" type="password" placeholder="仅当助手要求填写 Client Secret 时设置" />
+                  </label>
+                  <label class="space-y-1 md:col-span-2">
+                    <span class="text-xs font-medium text-gray-600 dark:text-dark-300">允许的回调地址（每行一个，须与助手页面显示完全一致）</span>
+                    <textarea
+                      v-model="newMcpClient.redirect_uris_text"
+                      class="input min-h-20 font-mono text-xs"
+                      placeholder="https://example.com/oauth/callback"
+                    ></textarea>
+                  </label>
+                  <div v-if="cimdInspectProblems.length" class="rounded-lg bg-amber-50 p-2 text-xs text-amber-800 dark:bg-amber-900/20 dark:text-amber-300 md:col-span-2">
+                    元数据提示：{{ cimdInspectProblems.join('；') }}
+                  </div>
+                  <div class="md:col-span-2">
+                    <button type="button" class="btn btn-secondary btn-sm" @click="addMcpClientToList">
+                      加入白名单列表
+                    </button>
+                  </div>
+                </div>
+
+                <div class="space-y-2">
+                  <div
+                    v-for="(client, idx) in mcpForm.clients"
+                    :key="client.client_id"
+                    class="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-gray-200 px-3 py-2.5 text-xs dark:border-dark-700"
+                  >
+                    <div class="min-w-0 flex-1 space-y-1">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="font-semibold text-gray-900 dark:text-white">{{ client.name || client.client_id }}</span>
+                        <span class="rounded-full bg-gray-100 px-2 py-0.5 text-[10px] uppercase text-gray-600 dark:bg-dark-700 dark:text-dark-300">
+                          {{ client.type }}
+                        </span>
+                        <span v-if="client.has_client_secret || client.client_secret" class="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] text-emerald-700 dark:bg-emerald-900/20 dark:text-emerald-300">
+                          含 Secret
+                        </span>
+                      </div>
+                      <div class="break-all font-mono text-[11px] text-gray-500 dark:text-dark-400">
+                        ID: {{ client.client_id }}
+                      </div>
+                      <div class="break-all font-mono text-[11px] text-gray-500 dark:text-dark-400">
+                        回调: {{ client.redirect_uris.join(' , ') }}
+                      </div>
+                    </div>
+                    <button type="button" class="btn btn-danger btn-sm shrink-0" @click="mcpForm.clients.splice(idx, 1)">
+                      移除
+                    </button>
+                  </div>
+                  <div v-if="!mcpForm.clients.length" class="py-3 text-center text-xs text-gray-500 dark:text-dark-400">
+                    尚未添加任何 OAuth 客户端
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card-footer flex flex-wrap items-center gap-3">
+              <button class="btn btn-primary btn-sm px-4 py-2" :disabled="savingMcpOAuth" @click="handleSaveMcpOAuth">
+                {{ savingMcpOAuth ? '保存中...' : '保存 MCP OAuth 设置' }}
+              </button>
+              <span class="text-xs text-gray-500 dark:text-dark-400">
+                Access Token 有效期 {{ Math.round(mcpMeta.access_token_ttl_sec / 60) }} 分钟，Refresh Token 每次刷新自动轮换并带重放自动吊销保护。
+              </span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header flex items-center justify-between gap-2">
+              <div>
+                <h3 class="text-base font-semibold text-gray-900 dark:text-white">已授权的 AI 助手</h3>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">查看每个助手获授的权限、分组范围与最近访问时间，支持一键立即撤销。</p>
+              </div>
+              <button class="btn btn-secondary btn-sm" @click="loadMcpOAuthData">刷新</button>
+            </div>
+            <div class="card-body">
+              <div class="overflow-x-auto rounded-2xl border border-gray-100 dark:border-dark-700">
+                <table class="min-w-full text-left text-xs">
+                  <thead class="bg-gray-50 text-gray-500 dark:bg-dark-800 dark:text-dark-400">
+                    <tr>
+                      <th class="px-3 py-2.5">应用</th>
+                      <th class="px-3 py-2.5">权限</th>
+                      <th class="px-3 py-2.5">访问范围</th>
+                      <th class="px-3 py-2.5">最近使用</th>
+                      <th class="px-3 py-2.5">状态 / 操作</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
+                    <tr v-for="authz in mcpAuthorizations" :key="authz.id">
+                      <td class="px-3 py-2.5">
+                        <div class="font-medium text-gray-900 dark:text-white">{{ authz.client_name || authz.client_id }}</div>
+                        <div class="max-w-[200px] truncate font-mono text-[10px] text-gray-400">{{ authz.client_id }}</div>
+                      </td>
+                      <td class="px-3 py-2.5">
+                        <div class="flex flex-wrap gap-1">
+                          <span v-for="s in authz.scopes" :key="s" class="rounded-full bg-sky-50 px-2 py-0.5 font-mono text-[10px] text-sky-700 dark:bg-sky-900/20 dark:text-sky-300">
+                            {{ s }}
+                          </span>
+                        </div>
+                      </td>
+                      <td class="px-3 py-2.5 text-gray-600 dark:text-dark-300">
+                        <span v-if="authz.scope_mode === 'all'">全部邮箱</span>
+                        <span v-else-if="authz.scope_mode === 'groups'">分组：{{ authz.allowed_groups.join('、') }}</span>
+                        <span v-else>指定 {{ authz.allowed_accounts.length }} 个邮箱</span>
+                        <span v-if="authz.include_locked" class="ml-1 text-amber-600">（含锁定组）</span>
+                      </td>
+                      <td class="px-3 py-2.5 text-gray-500 dark:text-dark-400">{{ authz.last_used_at || authz.created_at }}</td>
+                      <td class="px-3 py-2.5">
+                        <span v-if="authz.revoked_at" class="rounded-full bg-gray-100 px-2 py-0.5 text-gray-500 dark:bg-dark-700 dark:text-dark-400">
+                          已撤销 ({{ authz.revoke_reason || 'user' }})
+                        </span>
+                        <button v-else class="btn btn-danger btn-sm" @click="handleRevokeMcpAuthz(authz)">
+                          撤销授权
+                        </button>
+                      </td>
+                    </tr>
+                    <tr v-if="!mcpAuthorizations.length">
+                      <td colspan="5" class="px-4 py-6 text-center text-gray-500 dark:text-dark-400">
+                        暂无已授权的 AI 助手连接记录
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         </section>
@@ -940,27 +1357,43 @@ import { useRoute, useRouter } from 'vue-router'
 import { updateAdminCredentials } from '@/api/auth'
 import {
   createApiToken,
+  createProxy,
   deleteApiToken,
+  deleteProxy,
   disableApiToken,
   enableApiToken,
   getApiTokens,
+  getMcpOAuthAuthorizations,
+  getMcpOAuthSettings,
   getNotificationTemplateMeta,
+  getProxies,
   getSettings,
   getTokenRefreshHistory,
   getTranslateProviders,
+  inspectMcpOAuthClient,
   restoreAccountBackup,
+  revokeMcpOAuthAuthorization,
   runAccountBackup,
   runTokenRefresh,
+  saveMcpOAuthSettings,
   saveSettings,
   sendTestNotification,
+  testProxy,
   testTranslateService,
+  updateProxy,
   type ApiTokenItem,
   type NotificationTemplateMeta,
 } from '@/api/dashboard'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
-import type { AppSettings, TranslateProviderOption } from '@/types'
+import type {
+  AppSettings,
+  McpOAuthAuthorization,
+  McpOAuthClient,
+  ProxyItem,
+  TranslateProviderOption,
+} from '@/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -970,6 +1403,7 @@ const sectionGroups = [
     items: [
       { key: 'auto_receive', label: '自动收件' },
       { key: 'refresh', label: '邮箱刷新' },
+      { key: 'proxies', label: '代理配置' },
       { key: 'import', label: '导入规则' },
       { key: 'reading', label: '阅读偏好' },
     ],
@@ -985,6 +1419,7 @@ const sectionGroups = [
   {
     title: '系统与安全',
     items: [
+      { key: 'mcp', label: 'MCP 与 OAuth' },
       { key: 'backup', label: '备份' },
       { key: 'security', label: '安全' },
       { key: 'api', label: 'API' },
@@ -993,7 +1428,7 @@ const sectionGroups = [
 ]
 
 const sections = sectionGroups.flatMap((group) => group.items)
-const showGlobalSaveFooter = computed(() => !['security', 'api'].includes(currentSection.value))
+const showGlobalSaveFooter = computed(() => !['security', 'api', 'mcp'].includes(currentSection.value))
 
 const defaultTranslateProviders: TranslateProviderOption[] = [
   {
@@ -1113,10 +1548,14 @@ const form = reactive<AppSettings>({
   backup_interval_minutes: 1440,
   backup_directory: 'backups',
   backup_keep_count: 10,
+  backup_include_plaintext: false,
   oauth_client_id: '',
   oauth_redirect_uri: 'http://localhost:8765/callback',
   telegram_enabled: false,
   telegram_bot_token: '',
+  telegram_has_bot_token: false,
+  telegram_bot_token_masked: '',
+  clear_telegram_bot_token: false,
   telegram_chat_id: '',
   telegram_mail_mode: 'hourly',
   telegram_mail_group: '__all__',
@@ -1133,8 +1572,61 @@ const form = reactive<AppSettings>({
   telegram_translate_subject: true,
   translate_provider: 'free',
   translate_api_key: '',
+  translate_has_api_key: false,
+  translate_api_key_masked: '',
+  clear_translate_api_key: false,
   translate_model: '',
   translate_fallback_to_free: true,
+  group_proxy_ids: {},
+})
+
+// ---- Proxies State ----
+const proxies = ref<ProxyItem[]>([])
+const savingProxy = ref(false)
+const testingProxyId = ref<number | null>(null)
+const editingProxyId = ref<number | null>(null)
+const proxyForm = reactive({
+  name: '',
+  protocol: 'socks5' as 'http' | 'https' | 'socks5' | 'socks4',
+  host: '',
+  port: 1080,
+  username: '',
+  password: '',
+})
+const proxyGroupNames = computed(() => ['未分组', ...(form.custom_groups || []).map((g) => g.name)])
+
+// ---- MCP & OAuth 2.1 State ----
+const savingMcpOAuth = ref(false)
+const inspectingCimd = ref(false)
+const cimdInspectProblems = ref<string[]>([])
+const mcpAuthorizations = ref<McpOAuthAuthorization[]>([])
+const mcpMeta = reactive({
+  access_token_ttl_sec: 900,
+  refresh_token_ttl_sec: 2592000,
+})
+const mcpForm = reactive<{
+  enabled: boolean
+  public_url: string
+  fetch_proxy_id: number | null
+  scope_challenge: 'http' | 'tool'
+  clients: McpOAuthClient[]
+}>({
+  enabled: false,
+  public_url: '',
+  fetch_proxy_id: null,
+  scope_challenge: 'http',
+  clients: [],
+})
+const newMcpClient = reactive({
+  type: 'static' as 'static' | 'cimd',
+  name: '',
+  client_id: '',
+  client_secret: '',
+  redirect_uris_text: '',
+})
+const effectiveMcpEndpoint = computed(() => {
+  const base = (mcpForm.public_url || window.location.origin).replace(/\/+$/, '')
+  return `${base}/mcp`
 })
 
 const saving = ref(false)
@@ -1265,12 +1757,16 @@ const securityForm = reactive({
 onMounted(async () => {
   const response = await getSettings()
   Object.assign(form, response.data)
+  form.clear_telegram_bot_token = false
+  form.clear_translate_api_key = false
   securityForm.email = authStore.user?.email || ''
   await Promise.all([
     loadTranslateProviders(),
     loadNotificationTemplateMeta(),
     loadTokenRefreshHistory(),
     loadApiTokens(),
+    loadProxies(),
+    loadMcpOAuthData(),
   ])
 })
 
@@ -1308,6 +1804,8 @@ async function handleSave() {
   try {
     const response = await saveSettings(form)
     Object.assign(form, response.data)
+    form.clear_telegram_bot_token = false
+    form.clear_translate_api_key = false
     toastStore.push(response.message, 'success')
   } catch (error: any) {
     toastStore.push(error?.response?.data?.detail || '设置保存失败', 'error')
@@ -1359,7 +1857,7 @@ async function handleSaveSecurity() {
       current_password: securityForm.currentPassword,
       new_password: securityForm.newPassword,
     })
-    authStore.setSession(response.data.token, response.data.user)
+    authStore.setSession(response.data.token || '', response.data.user)
     securityForm.email = response.data.user.email
     securityForm.currentPassword = ''
     securityForm.newPassword = ''
@@ -1500,6 +1998,264 @@ async function copyApiToken() {
   if (!createdApiToken.value) return
   await navigator.clipboard.writeText(createdApiToken.value)
   toastStore.push('API Key 已复制', 'success')
+}
+
+async function copyText(text: string, msg: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    toastStore.push(msg, 'success')
+  } catch {
+    toastStore.push('复制失败，请手动选中复制', 'error')
+  }
+}
+
+// ---- Proxies Handlers ----
+async function loadProxies() {
+  try {
+    const response = await getProxies()
+    proxies.value = response.data.items || []
+  } catch {
+    // Ignore initial proxy load errors
+  }
+}
+
+function resetProxyForm() {
+  editingProxyId.value = null
+  proxyForm.name = ''
+  proxyForm.protocol = 'socks5'
+  proxyForm.host = ''
+  proxyForm.port = 1080
+  proxyForm.username = ''
+  proxyForm.password = ''
+}
+
+function startEditProxy(item: ProxyItem) {
+  editingProxyId.value = item.id
+  proxyForm.name = item.name
+  proxyForm.protocol = item.protocol
+  proxyForm.host = item.host
+  proxyForm.port = item.port
+  proxyForm.username = item.username
+  proxyForm.password = ''
+}
+
+async function handleSaveProxy() {
+  if (!proxyForm.name.trim() || !proxyForm.host.trim()) {
+    toastStore.push('请填写代理名称和主机地址', 'error')
+    return
+  }
+  savingProxy.value = true
+  try {
+    if (editingProxyId.value) {
+      const res = await updateProxy(editingProxyId.value, {
+        name: proxyForm.name,
+        protocol: proxyForm.protocol,
+        host: proxyForm.host,
+        port: proxyForm.port,
+        username: proxyForm.username,
+        password: proxyForm.password || undefined,
+      })
+      toastStore.push(res.message, 'success')
+    } else {
+      const res = await createProxy({
+        name: proxyForm.name,
+        protocol: proxyForm.protocol,
+        host: proxyForm.host,
+        port: proxyForm.port,
+        username: proxyForm.username,
+        password: proxyForm.password,
+      })
+      toastStore.push(res.message, 'success')
+    }
+    resetProxyForm()
+    await loadProxies()
+  } catch (error: any) {
+    toastStore.push(error?.response?.data?.detail || '保存代理失败', 'error')
+  } finally {
+    savingProxy.value = false
+  }
+}
+
+async function handleDeleteProxy(item: ProxyItem) {
+  if (!window.confirm(`确定删除代理「${item.name}」吗？关联账号将恢复直连。`)) return
+  try {
+    const res = await deleteProxy(item.id)
+    toastStore.push(res.message, 'success')
+    if (editingProxyId.value === item.id) resetProxyForm()
+    await loadProxies()
+  } catch (error: any) {
+    toastStore.push(error?.response?.data?.detail || '删除代理失败', 'error')
+  }
+}
+
+async function handleTestProxy(item: ProxyItem) {
+  testingProxyId.value = item.id
+  try {
+    const res = await testProxy(item.id, 'imap-mail.outlook.com:993')
+    toastStore.push(res.message, 'success')
+  } catch (error: any) {
+    toastStore.push(error?.response?.data?.detail || '代理测试失败', 'error')
+  } finally {
+    testingProxyId.value = null
+  }
+}
+
+function onGroupProxyChange(groupName: string, rawVal: string) {
+  if (!form.group_proxy_ids) {
+    form.group_proxy_ids = {}
+  }
+  const num = Number(rawVal)
+  if (!rawVal || !Number.isFinite(num) || num <= 0) {
+    delete form.group_proxy_ids[groupName]
+  } else {
+    form.group_proxy_ids[groupName] = Math.round(num)
+  }
+}
+
+// ---- MCP & OAuth 2.1 Handlers ----
+async function loadMcpOAuthData() {
+  try {
+    const [settingsRes, authzRes] = await Promise.all([
+      getMcpOAuthSettings(),
+      getMcpOAuthAuthorizations(),
+    ])
+    const s = settingsRes.data
+    mcpForm.enabled = Boolean(s.enabled)
+    mcpForm.public_url = s.public_url || (window.location.protocol === 'https:' ? window.location.origin : '')
+    mcpForm.fetch_proxy_id = s.fetch_proxy_id ?? null
+    mcpForm.scope_challenge = s.scope_challenge === 'tool' ? 'tool' : 'http'
+    mcpForm.clients = (s.clients || []).map((c) => ({ ...c, redirect_uris: [...(c.redirect_uris || [])] }))
+    mcpMeta.access_token_ttl_sec = s.access_token_ttl_sec || 900
+    mcpMeta.refresh_token_ttl_sec = s.refresh_token_ttl_sec || 2592000
+    mcpAuthorizations.value = authzRes.data.items || []
+  } catch {
+    // Ignore initial load failure
+  }
+}
+
+function applyMcpPreset(preset: 'muse' | 'claude' | 'grok' | 'chatgpt') {
+  cimdInspectProblems.value = []
+  if (preset === 'muse') {
+    newMcpClient.type = 'static'
+    newMcpClient.name = 'Meta Muse'
+    newMcpClient.client_id = 'meta-muse'
+    newMcpClient.client_secret = ''
+    newMcpClient.redirect_uris_text = ''
+    toastStore.push('已预填 Meta Muse 模板，请粘贴 Muse 页面显示的回调地址（Redirect URI）后加入白名单', 'success')
+  } else if (preset === 'claude') {
+    newMcpClient.type = 'static'
+    newMcpClient.name = 'Claude Duet'
+    newMcpClient.client_id = 'claude-duet'
+    newMcpClient.client_secret = ''
+    newMcpClient.redirect_uris_text = 'https://claude.ai/api/mcp/auth_callback'
+  } else if (preset === 'grok') {
+    newMcpClient.type = 'static'
+    newMcpClient.name = 'Grok Bot'
+    newMcpClient.client_id = 'grok-bot'
+    newMcpClient.client_secret = ''
+    newMcpClient.redirect_uris_text = ''
+    toastStore.push('已预填 Grok Bot 模板，请粘贴 Grok 页面显示的回调地址后加入白名单', 'success')
+  } else {
+    newMcpClient.type = 'cimd'
+    newMcpClient.name = 'ChatGPT'
+    newMcpClient.client_id = ''
+    newMcpClient.client_secret = ''
+    newMcpClient.redirect_uris_text = ''
+    toastStore.push('请粘贴 ChatGPT 提供的客户端元数据 URL 并点击「读取元数据」', 'success')
+  }
+}
+
+async function handleInspectCimd() {
+  if (!newMcpClient.client_id.trim()) {
+    toastStore.push('请先填写客户端元数据 URL', 'error')
+    return
+  }
+  inspectingCimd.value = true
+  cimdInspectProblems.value = []
+  try {
+    const res = await inspectMcpOAuthClient(newMcpClient.client_id.trim(), mcpForm.fetch_proxy_id)
+    if (res.data.client_name && !newMcpClient.name) {
+      newMcpClient.name = res.data.client_name
+    }
+    if (res.data.redirect_uris.length) {
+      newMcpClient.redirect_uris_text = res.data.redirect_uris.join('\n')
+    }
+    cimdInspectProblems.value = res.data.problems || []
+    toastStore.push(res.message, 'success')
+  } catch (error: any) {
+    toastStore.push(error?.response?.data?.detail || '读取元数据失败', 'error')
+  } finally {
+    inspectingCimd.value = false
+  }
+}
+
+function addMcpClientToList() {
+  const cid = newMcpClient.client_id.trim()
+  const redirects = newMcpClient.redirect_uris_text
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!cid) {
+    toastStore.push('请填写 Client ID', 'error')
+    return
+  }
+  if (!redirects.length) {
+    toastStore.push('请至少填写一个回调地址（Redirect URI）', 'error')
+    return
+  }
+  const existingIdx = mcpForm.clients.findIndex((c) => c.client_id === cid)
+  const item: McpOAuthClient = {
+    type: newMcpClient.type,
+    client_id: cid,
+    name: newMcpClient.name.trim() || cid,
+    redirect_uris: redirects,
+    ...(newMcpClient.type === 'static' && newMcpClient.client_secret ? { client_secret: newMcpClient.client_secret } : {}),
+  }
+  if (existingIdx >= 0) {
+    mcpForm.clients.splice(existingIdx, 1, item)
+  } else {
+    mcpForm.clients.push(item)
+  }
+  newMcpClient.name = ''
+  newMcpClient.client_id = ''
+  newMcpClient.client_secret = ''
+  newMcpClient.redirect_uris_text = ''
+  cimdInspectProblems.value = []
+  toastStore.push('已加入客户端列表，请点击下方「保存 MCP OAuth 设置」生效', 'success')
+}
+
+async function handleSaveMcpOAuth() {
+  savingMcpOAuth.value = true
+  try {
+    const res = await saveMcpOAuthSettings({
+      enabled: mcpForm.enabled,
+      public_url: mcpForm.public_url,
+      fetch_proxy_id: mcpForm.fetch_proxy_id,
+      scope_challenge: mcpForm.scope_challenge,
+      clients: mcpForm.clients,
+    })
+    mcpForm.enabled = res.data.enabled
+    mcpForm.public_url = res.data.public_url
+    mcpForm.clients = res.data.clients || []
+    toastStore.push(res.message, 'success')
+  } catch (error: any) {
+    toastStore.push(error?.response?.data?.detail || '保存 MCP OAuth 设置失败', 'error')
+  } finally {
+    savingMcpOAuth.value = false
+  }
+}
+
+async function handleRevokeMcpAuthz(authz: McpOAuthAuthorization) {
+  if (!window.confirm(`确定撤销「${authz.client_name || authz.client_id}」的访问授权吗？撤销后该助手将立即失去访问权限。`)) {
+    return
+  }
+  try {
+    const res = await revokeMcpOAuthAuthorization(authz.id)
+    toastStore.push(res.message, 'success')
+    await loadMcpOAuthData()
+  } catch (error: any) {
+    toastStore.push(error?.response?.data?.detail || '撤销授权失败', 'error')
+  }
 }
 
 async function loadTranslateProviders() {
@@ -1677,6 +2433,8 @@ async function handleTestNotification() {
   try {
     const saveResponse = await saveSettings(form)
     Object.assign(form, saveResponse.data)
+    form.clear_telegram_bot_token = false
+    form.clear_translate_api_key = false
     const response = await sendTestNotification()
     toastStore.push(response.message, 'success')
   } catch (error: any) {

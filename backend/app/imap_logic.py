@@ -13,7 +13,9 @@ import time
 from typing import Any, Callable, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from .proxy_support import open_imap_ssl, proxy_urlopen
 from zoneinfo import ZoneInfo
 
 from .models import DEFAULT_IMPORT_DELIMITERS, MailAccount, MailItem
@@ -286,7 +288,7 @@ def get_access_token_by_refresh_token(
     request = Request(token_url, data=body, method="POST")
     request.add_header("Content-Type", "application/x-www-form-urlencoded")
     try:
-        with urlopen(request, timeout=15) as response:
+        with proxy_urlopen(request, timeout=15) as response:
             raw = response.read().decode("utf-8", errors="replace")
         data = json.loads(raw)
         access_token = data.get("access_token", "")
@@ -439,7 +441,7 @@ def _graph_api_request(
     if data_bytes is not None:
         request.add_header("Content-Type", "application/json; charset=utf-8")
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with proxy_urlopen(request, timeout=timeout) as response:
             status_code = getattr(response, "status", 200) or 200
             headers = {k.lower(): v for k, v in response.headers.items()}
             raw = response.read()
@@ -786,7 +788,7 @@ def connect_imap(account: MailAccount) -> tuple[Optional[imaplib.IMAP4_SSL], Opt
             errors.append(f"{label}: {secret}")
             continue
         try:
-            client = imaplib.IMAP4_SSL(account.imap_host, account.imap_port, timeout=15)
+            client = open_imap_ssl(account.imap_host, account.imap_port, timeout=15)
             if mode == "LOGIN":
                 client.login(account.email, secret)
             else:
