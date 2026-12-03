@@ -699,18 +699,20 @@ def _fetch_graph_folder_delta(
     saved_delta_link: str,
     latest_dt: Optional[dt.datetime],
     *,
-    max_pages: int = 8,
+    max_pages: int = 50,
 ) -> tuple[Optional[list[dict]], Optional[str], bool]:
     """
     Fetch incremental changes for a single folder using Microsoft Graph /messages/delta.
-    Returns (items_or_none, new_delta_link_or_none, used_delta_ok).
-    Automatically resets and retries once if an existing delta cursor expired (HTTP 410 / SyncStateNotFound).
+    Returns (items_or_none, next_cursor_or_none, used_delta_ok).
+    - Automatically resets and retries once if an existing delta/next cursor expired (HTTP 410 / SyncStateNotFound).
+    - If a single cycle exceeds max_pages before reaching @odata.deltaLink, persists @odata.nextLink as a
+      resumable cursor so the next cycle continues forward instead of repeating earlier pages.
     """
     using_saved = bool(saved_delta_link and saved_delta_link.startswith("https://graph.microsoft.com/"))
     url = saved_delta_link if using_saved else _build_initial_graph_delta_path(folder_id, latest_dt)
     retried_expired = False
     collected: list[dict] = []
-    new_delta_link: Optional[str] = None
+    next_cursor: Optional[str] = None
     pages = 0
 
     while url and pages < max_pages:
@@ -719,14 +721,14 @@ def _fetch_graph_folder_delta(
             access_token,
             method="GET",
             timeout=20,
-            extra_headers={"Prefer": "odata.maxpagesize=50"},
+            extra_headers={"Prefer": "odata.maxpagesize=100"},
         )
         if payload is None or status_code >= 400:
             if using_saved and not retried_expired and _is_delta_cursor_expired(status_code, err):
                 retried_expired = True
                 using_saved = False
                 collected.clear()
-                new_delta_link = None
+                next_cursor = None
                 pages = 0
                 url = _build_initial_graph_delta_path(folder_id, latest_dt)
                 continue
@@ -742,15 +744,15 @@ def _fetch_graph_folder_delta(
         next_link = str(payload.get("@odata.nextLink") or "").strip()
         delta_link = str(payload.get("@odata.deltaLink") or "").strip()
         if next_link.startswith("https://graph.microsoft.com/"):
+            next_cursor = next_link
             url = next_link
             continue
         if delta_link.startswith("https://graph.microsoft.com/"):
-            new_delta_link = delta_link
+            next_cursor = delta_link
         url = ""
         break
 
-    # If stream was truncated by max_pages before reaching deltaLink, keep items but do not store partial cursor
-    return collected, new_delta_link, True
+    return collected, next_cursor, True
 
 
 def _apply_graph_message_item(

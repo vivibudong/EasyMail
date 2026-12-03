@@ -137,7 +137,7 @@ def test_graph_delta_sync_bootstrap_updates_removals_and_410_reset(tmp_path: Pat
     assert by_id1["m1"].has_attachments is True
     assert updated1["inbox"].endswith("$deltatoken=tok1")
     assert updated1["junkemail"].endswith("$deltatoken=junk1")
-    assert calls[0][1] == {"Prefer": "odata.maxpagesize=50"}
+    assert calls[0][1] == {"Prefer": "odata.maxpagesize=100"}
 
     # Persist cursors in SQLite & verify reload
     storage.save_graph_delta_links(account.email, updated1)
@@ -185,3 +185,79 @@ def test_graph_delta_sync_bootstrap_updates_removals_and_410_reset(tmp_path: Pat
     # Deleting account cleans up graph_delta_state rows automatically
     storage.delete_accounts_by_emails([account.email])
     assert storage.load_graph_delta_links(account.email) == {}
+
+
+def test_graph_delta_resumes_nextlink_and_atomic_mail_cache_commit(tmp_path: Path, monkeypatch):
+    import datetime as dt
+    from app.models import MailItem
+
+    visited: list[str] = []
+
+    def fake_graph_req(path, access_token, *, method="GET", json_body=None, timeout=20, raw_bytes=False, extra_headers=None):
+        visited.append(path)
+        if "skiptoken=p2" in path:
+            return (
+                {
+                    "value": [{"id": "m2"}],
+                    "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=p3",
+                },
+                200,
+                {},
+                "OK",
+            )
+        if "skiptoken=p3" in path:
+            return (
+                {
+                    "value": [{"id": "m3"}],
+                    "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=final",
+                },
+                200,
+                {},
+                "OK",
+            )
+        return (
+            {
+                "value": [{"id": "m1"}],
+                "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=p2",
+            },
+            200,
+            {},
+            "OK",
+        )
+
+    monkeypatch.setattr(imap_logic, "_graph_api_request", fake_graph_req)
+
+    # Cycle 1 stops at max_pages=2 -> returns @odata.nextLink (skiptoken=p3) as resumable cursor
+    items1, cursor1, ok1 = imap_logic._fetch_graph_folder_delta("inbox", "tok", "", None, max_pages=2)
+    assert ok1 is True
+    assert [i["id"] for i in items1] == ["m1", "m2"]
+    assert cursor1 and "skiptoken=p3" in cursor1
+
+    # Cycle 2 resumes directly from skiptoken=p3 (never re-fetches p1/p2!) and reaches final @odata.deltaLink
+    items2, cursor2, ok2 = imap_logic._fetch_graph_folder_delta("inbox", "tok", cursor1, None, max_pages=2)
+    assert ok2 is True
+    assert [i["id"] for i in items2] == ["m3"]
+    assert cursor2 and "$deltatoken=final" in cursor2
+    assert len(visited) == 3
+
+    # Atomic SQLite commit: mail_cache + graph_delta_state persisted in ONE transaction
+    storage = SqliteStorage(tmp_path)
+    acc = MailAccount(
+        email="atomic@outlook.com",
+        mails=[
+            MailItem(
+                account_email="atomic@outlook.com",
+                msg_id=b"m3",
+                folder="收件箱",
+                local_key="atomic@outlook.com|graph|inbox|m3",
+                subject="Atomic Commit",
+                from_text="a@b.com",
+                date_text="2026-12-03 16:00:00",
+                date_value=dt.datetime(2026, 12, 3, 16, 0, 0),
+                source="graph",
+            )
+        ],
+    )
+    storage.save_mail_cache(acc, delta_links={"inbox": cursor2})
+    assert len(storage.load_mail_cache(acc, set())) == 1
+    assert storage.load_graph_delta_links(acc.email) == {"inbox": cursor2}

@@ -5,12 +5,13 @@ services:
     environment:
       DATA_DIR: /app/data
       CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      # 如在同目录创建了 0600 权限的 .env 并写入 EASYMAIL_MASTER_KEY=...，会自动传入容器与 ./data 物理分离
+      EASYMAIL_MASTER_KEY: ${EASYMAIL_MASTER_KEY:-}
       # 生产环境建议配合 HTTPS 反向代理，并设置：
       # PUBLIC_URL: https://mail.example.com
       # CORS_ORIGINS: https://mail.example.com
       # TRUST_PROXY: "true"
       # COOKIE_SECURE: "true"
-      # EASYMAIL_MASTER_KEY: "请通过独立 .env 注入 32 字节 Base64 主密钥"
     volumes:
       - ./data:/app/data
     ports:

@@ -615,7 +615,12 @@ class SqliteStorage:
             mails.append(item)
         return mails
 
-    def save_mail_cache(self, account: MailAccount) -> None:
+    def save_mail_cache(
+        self,
+        account: MailAccount,
+        *,
+        delta_links: Optional[dict[str, str]] = None,
+    ) -> None:
         now = self._utc_now_iso()
         desired_keys = {item.local_key for item in account.mails}
         with self._connect() as connection:
@@ -651,6 +656,28 @@ class SqliteStorage:
                         for item in account.mails
                     ],
                 )
+            if delta_links:
+                for folder_id, delta_link in delta_links.items():
+                    fid = str(folder_id or "").strip()
+                    link = str(delta_link or "").strip()
+                    if not fid:
+                        continue
+                    if not link:
+                        connection.execute(
+                            "DELETE FROM graph_delta_state WHERE account_email = ? AND folder_id = ?",
+                            (account.email, fid),
+                        )
+                    else:
+                        connection.execute(
+                            """
+                            INSERT INTO graph_delta_state(account_email, folder_id, delta_link, updated_at)
+                            VALUES(?, ?, ?, ?)
+                            ON CONFLICT(account_email, folder_id) DO UPDATE SET
+                                delta_link = excluded.delta_link,
+                                updated_at = excluded.updated_at
+                            """,
+                            (account.email, fid, link, now),
+                        )
 
     def upsert_mail_item(self, account_email: str, item: MailItem) -> None:
         now = self._utc_now_iso()

@@ -526,3 +526,17 @@ def test_ssrf_net_guard_blocks_internal_targets(monkeypatch):
     dummy_proxy = ProxyConfig(id=1, name="p", protocol="socks5", host="127.0.0.1", port=1080)
     with pytest.raises(OutboundError, match="内网或保留地址"):
         safe_fetch("https://rebind.evil.test/oauth-client.json", https_only=True, allow_private=False, proxy=dummy_proxy)
+
+    # Proxy mode MUST pin the validated public IP when opening the proxy socket (closing DNS rebinding window)
+    from app import net_guard as ng_mod
+
+    seen_proxy_targets: list[tuple[str, int]] = []
+
+    def fake_open_proxy_socket(proxy_cfg, target_host, target_port, timeout=15.0):
+        seen_proxy_targets.append((target_host, target_port))
+        raise RuntimeError("sentinel-stop-after-pin-check")
+
+    monkeypatch.setattr(ng_mod, "open_proxy_socket", fake_open_proxy_socket)
+    with pytest.raises(OutboundError, match="sentinel-stop-after-pin-check"):
+        safe_fetch("https://public.example.test/oauth-client.json", https_only=True, allow_private=False, proxy=dummy_proxy)
+    assert seen_proxy_targets == [("93.184.216.34", 443)]

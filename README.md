@@ -61,6 +61,7 @@ services:
     environment:
       DATA_DIR: /app/data
       CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      EASYMAIL_MASTER_KEY: ${EASYMAIL_MASTER_KEY:-}
     volumes:
       - ./data:/app/data
     ports:
@@ -77,7 +78,7 @@ docker compose up -d && docker compose logs -f
 - `PUBLIC_URL`: 你的对外 HTTPS 地址（供远程 MCP / OAuth 2.1 元数据与自动 `Secure` Cookie 使用）
 - `TRUST_PROXY`: `true`（仅在可信反代后开启，用于登录限流准确识别客户端 IP）
 - `COOKIE_SECURE`: 默认 `auto`（检测到 HTTPS / 反代 HTTPS 自动启用 `Secure` Cookie），生产 HTTPS 环境可显式设为 `true`
-- `EASYMAIL_MASTER_KEY`: 推荐通过独立 `.env`（权限 `0600`）注入 32 字节 Base64/Hex 主密钥，实现密钥与 `./data` 目录物理分离；未设置时会自动生成并保存至 `./data/master.key`（`0600`），请务必妥善备份。
+- `EASYMAIL_MASTER_KEY`: 推荐在同目录创建独立 `.env` 文件（权限 `0600`，内容如 `EASYMAIL_MASTER_KEY=<32字节Base64密钥>`），配合上方 Compose 中的 `EASYMAIL_MASTER_KEY: ${EASYMAIL_MASTER_KEY:-}`（或 `env_file: [.env]`）即可自动传入容器，实现主密钥与 `./data` 目录物理分离；留空时会自动生成并保存至 `./data/master.key`（`0600`），请务必妥善备份。
 
 本机调试可直接访问 `http://127.0.0.1:3000`；生产环境请通过反代域名 `https://你的域名` 访问。
 

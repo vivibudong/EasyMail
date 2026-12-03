@@ -3065,8 +3065,6 @@ class MailManager:
                             delta_links=delta_links,
                             updated_delta_links=updated_delta_links,
                         )
-                    if "成功" in message and updated_delta_links:
-                        self.storage.save_graph_delta_links(account.email, updated_delta_links)
                     with self.lock:
                         account.mails = mails
                         self._deduplicate_account_mails(account)
@@ -3100,7 +3098,10 @@ class MailManager:
                             account.last_error = message
                             self.rebuild_mail_pool()
                             self.log_event("error", "mail_fetch", "receive_failed", account.email, "收件失败", {"error": message})
-                        self.storage.save_mail_cache(account)
+                        self.storage.save_mail_cache(
+                            account,
+                            delta_links=(updated_delta_links if ("成功" in message and updated_delta_links) else None),
+                        )
                         if codes_changed:
                             self.log_event("info", "verification", "extract_headers", account.email, "验证码标题提取完成")
                         if auto_body_queued:

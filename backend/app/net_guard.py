@@ -48,6 +48,17 @@ _BLOCKED_V6 = [
 ]
 
 
+_FAKE_IP_V4 = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_clash_fake_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(str(ip_str or "").strip().strip("[]"))
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and addr in _FAKE_IP_V4
+
+
 def is_private_ip(ip_str: str) -> bool:
     try:
         addr = ipaddress.ip_address(str(ip_str or "").strip().strip("[]"))
@@ -148,10 +159,13 @@ def safe_fetch(
     conn: Optional[http.client.HTTPConnection] = None
     try:
         if proxy is not None:
+            proxy_target_host = host
             if not allow_private:
-                # Validate DNS resolution against private/reserved CIDRs even in proxy mode to prevent domain SSRF
-                resolve_public_ip(host, port, allow_private=False)
-            raw_sock = open_proxy_socket(proxy, host, port, timeout=timeout)
+                # Resolve and pin validated public IP before opening proxy tunnel to close DNS rebinding window
+                pinned_ip = resolve_public_ip(host, port, allow_private=False)
+                if not _is_clash_fake_ip(pinned_ip):
+                    proxy_target_host = pinned_ip
+            raw_sock = open_proxy_socket(proxy, proxy_target_host, port, timeout=timeout)
             if scheme == "https":
                 ctx = ssl.create_default_context()
                 sock = ctx.wrap_socket(raw_sock, server_hostname=host)
